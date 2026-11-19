@@ -8904,11 +8904,18 @@ async def manual_ship_orders(
         results = []
 
         # 遍历每个订单
+        log_with_user(
+            'info',
+            f"手动发货入参: order_ids={order_ids!r}, user_id={user_id}, "
+            f"可用账号={list(user_cookies.keys())}",
+            current_user,
+        )
         for order_id in order_ids:
             try:
                 # 获取订单信息
                 order = db_manager.get_order_by_id(order_id)
                 if not order:
+                    log_with_user('warning', f"手动发货跳过: 订单 {order_id!r} 在本地库不存在", current_user)
                     results.append({
                         'order_id': order_id,
                         'success': False,
@@ -8920,6 +8927,12 @@ async def manual_ship_orders(
                 # 验证订单属于当前用户
                 cookie_id = order.get('cookie_id')
                 if cookie_id not in user_cookies:
+                    log_with_user(
+                        'warning',
+                        f"手动发货未执行: 订单 {order_id} 归属账号 {cookie_id!r} "
+                        f"不在当前用户 {user_id} 的账号列表 {list(user_cookies.keys())} 中",
+                        current_user,
+                    )
                     results.append({
                         'order_id': order_id,
                         'success': False,
