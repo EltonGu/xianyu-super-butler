@@ -10093,6 +10093,97 @@ class XianyuLive:
                 )
             logger.error(f"处理聊天消息回复时发生错误: {self._safe_str(e)}")
 
+    async def _try_handle_sync_frame_auto_delivery(self, websocket, message: dict) -> bool:
+        """处理闲鱼"增量更新帧"格式的付款通知，触发自动发货。
+
+        新版闲鱼付款通知可能不在标准聊天帧(message['1']['10'])里，而是：
+          - message['1'] 是形如 'xxxx.PNM' 的字符串（不是 dict）
+          - 触发文案在 message['4']['reminderContent'] / ['detailNotice']
+          - message['4'] 里还有 senderUserId / reminderUrl(itemId=&sid=)
+        这种帧会被 is_chat_message 判为非聊天消息直接丢弃，导致自动发货漏发。
+        本方法在丢弃前尝试识别并处理。
+
+        Returns:
+            bool: True 表示已作为付款触发处理（调用方应 return）；False 表示不是付款触发帧。
+        """
+        if not isinstance(message, dict):
+            return False
+        payload = message.get('4')
+        if not isinstance(payload, dict):
+            return False
+
+        # 提取触发文案（兼容 reminderContent / detailNotice）
+        trigger_text = ''
+        for key in ('reminderContent', 'detailNotice'):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                trigger_text = value.strip()
+                break
+        if not trigger_text or not self._is_auto_delivery_trigger(trigger_text):
+            return False
+
+        # 提取买家/商品/会话信息
+        send_user_id = str(payload.get('senderUserId') or '').strip()
+        send_user_name = payload.get('senderNick') or payload.get('reminderTitle') or '未知用户'
+
+        reminder_url = payload.get('reminderUrl') or ''
+        item_id = ''
+        chat_id = ''
+        if isinstance(reminder_url, str) and reminder_url:
+            match_item = re.search(r'[?&]itemId=([^&]+)', reminder_url)
+            if match_item:
+                item_id = match_item.group(1)
+            match_sid = re.search(r'[?&]sid=([^&]+)', reminder_url)
+            if match_sid:
+                chat_id = match_sid.group(1)
+
+        # 会话ID兜底：message['2'] 形如 '69305749933@goofish'
+        if not chat_id:
+            chat_id_raw = message.get('2', '')
+            chat_id = str(chat_id_raw).split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+
+        # 商品ID兜底：从 message['3'] 的 orderId 反查订单
+        from app.db_manager import db_manager
+
+        msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+        # 订单ID：先尝试直接从消息体提取
+        order_id = self._extract_order_id(message)
+        # 本帧通常没有 orderId，用 (商品, 买家) 反查最近的订单
+        if not order_id and item_id and send_user_id:
+            try:
+                recent_order = db_manager.get_recent_order_by_item_and_buyer(item_id, send_user_id)
+                if recent_order:
+                    order_id = str(recent_order.get('order_id') or '')
+                    logger.info(
+                        f'[{msg_time}] 【{self.cookie_id}】同步更新帧按(商品,买家)反查到订单ID: {order_id}'
+                    )
+            except Exception as e:
+                logger.error(f'[{msg_time}] 【{self.cookie_id}】同步更新帧反查订单ID失败: {self._safe_str(e)}')
+
+        if not order_id:
+            logger.warning(
+                f'[{msg_time}] 【{self.cookie_id}】同步更新帧检测到付款触发「{trigger_text}」，'
+                f'但未能确定订单ID（item_id={item_id or "空"}, buyer={send_user_id or "空"}），跳过自动发货'
+            )
+            return False
+
+        logger.info(
+            f'[{msg_time}] 【{self.cookie_id}】✅ 同步更新帧检测到自动发货触发消息「{trigger_text}」，'
+            f'订单ID={order_id}，进入订单校验'
+        )
+
+        # 构造一个可被 _extract_order_id 复用的 message 副本：
+        # 将 order_id 注入 message['3']（_extract_order_id 方法2.5 读取 message['3'].orderId）
+        sync_message = dict(message)
+        sync_message['3'] = {'orderId': order_id}
+
+        await self._handle_auto_delivery(
+            websocket, sync_message, send_user_name, send_user_id,
+            item_id, chat_id, msg_time
+        )
+        return True
+
     async def handle_message(self, message_data, websocket):
         """处理所有类型的消息"""
         try:
@@ -10337,6 +10428,17 @@ class XianyuLive:
 
             # 判断是否为聊天消息
             if not self.is_chat_message(message):
+                # 【兜底】闲鱼新版"增量更新帧"：付款通知不再以标准聊天消息帧(message['1']['10'])
+                # 下发，而是把触发文案放在 message['4']（reminderContent/detailNotice），
+                # 且 message['1'] 只是一个 .PNM 字符串。此时 is_chat_message 判为 False 会
+                # 直接 return，导致自动发货永远不触发（漏发）。这里在早退之前先尝试从
+                # message['4'] 提取付款触发文案并走自动发货流程。
+                try:
+                    handled = await self._try_handle_sync_frame_auto_delivery(websocket, message)
+                    if handled:
+                        return
+                except Exception as e:
+                    logger.error(f"【{self.cookie_id}】处理同步更新帧自动发货时异常: {self._safe_str(e)}")
                 logger.warning("非聊天消息")
                 return
 
