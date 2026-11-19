@@ -5197,7 +5197,11 @@ class XianyuLive:
             logger.info("📱 Bark通知 - 开始处理")
 
             # 解析配置
-            server_url = config_data.get('server_url', 'https://api.day.app').rstrip('/')
+            # server_url 可能被存成空字符串（前端留空/清空后保存），此时
+            # dict.get 的默认值不会生效，会让请求地址退化成相对路径 "/push"
+            # 导致 aiohttp 抛异常。这里显式兜底到官方服务器地址。
+            server_url = (config_data.get('server_url') or '').strip() or 'https://api.day.app'
+            server_url = server_url.rstrip('/')
             device_key = config_data.get('device_key', '')
             title = config_data.get('title', '闲鱼自动回复通知')
             sound = config_data.get('sound', 'default')
