@@ -2338,7 +2338,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                                 log_with_user('warning', f"账号实例不存在: {account_id}，尝试从数据库获取通知配置", current_user)
                                 try:
                                     # 尝试从数据库获取通知配置
-                                    notifications = db_manager.get_account_notifications(account_id)
+                                    notifications = db_manager.get_account_notifications(account_id, event_type='captcha_manual')
                                     if notifications:
                                         log_with_user('info', f"找到 {len(notifications)} 个通知配置，但需要账号实例才能发送", current_user)
                                         log_with_user('warning', f"账号实例不存在，无法发送通知: {account_id}。请确保账号已登录并运行中。", current_user)
@@ -2400,7 +2400,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                                 log_with_user('warning', f"账号实例不存在: {account_id}，尝试从数据库获取通知配置", current_user)
                                 try:
                                     # 尝试从数据库获取通知配置
-                                    notifications = db_manager.get_account_notifications(account_id)
+                                    notifications = db_manager.get_account_notifications(account_id, event_type='captcha_manual')
                                     if notifications:
                                         log_with_user('info', f"找到 {len(notifications)} 个通知配置，但需要账号实例才能发送", current_user)
                                         log_with_user('warning', f"账号实例不存在，无法发送通知: {account_id}。请确保账号已登录并运行中。", current_user)
@@ -6397,7 +6397,7 @@ class AIReplySettings(BaseModel):
     ai_enabled: bool
     model_name: str = "qwen-plus"
     api_key: str = ""
-    base_url: str = "https://ai.corleom.com/v1"
+    base_url: str = ""
     user_agent: str = ""
     max_discount_percent: int = 10
     max_discount_amount: int = 100

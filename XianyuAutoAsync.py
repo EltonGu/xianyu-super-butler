@@ -4924,7 +4924,9 @@ class XianyuLive:
         try:
             from app.db_manager import db_manager
 
-            notifications = db_manager.get_account_notifications(self.cookie_id) or []
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='delivery_timeout'
+            ) or []
         except Exception as e:
             logger.error(f"📱 读取通知渠道失败: {self._safe_str(e)}")
             return 0
@@ -5012,10 +5014,17 @@ class XianyuLive:
             logger.info(f"📱 开始发送消息通知 - 账号: {self.cookie_id}, 买家: {send_user_name}")
 
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            # 传入 event_type='buyer_message' 以便按用户在「买家消息」事件上的订阅过滤。
+            # 之前漏传该参数，导致无论用户是否勾选/取消「买家消息」都会推送；
+            # 取消订阅后依然收到买家消息通知即源于此。
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='buyer_message'
+            )
 
             if not notifications:
-                logger.warning(f"📱 账号 {self.cookie_id} 未配置消息通知，跳过通知发送")
+                logger.info(
+                    f"📱 账号 {self.cookie_id} 未订阅「买家消息」通知或未配置渠道，跳过通知发送"
+                )
                 return
 
             logger.info(f"📱 找到 {len(notifications)} 个通知渠道配置")
@@ -5584,10 +5593,12 @@ class XianyuLive:
             from app.db_manager import db_manager
 
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='cookie_invalid'
+            )
 
             if not notifications:
-                logger.warning("未配置消息通知，跳过Token刷新通知")
+                logger.info("未订阅「账号异常」通知，跳过Token刷新通知")
                 return
 
             # 构造通知消息
@@ -5748,8 +5759,13 @@ class XianyuLive:
         try:
             from app.db_manager import db_manager
 
+            # 该方法既用于失败也用于成功（如"发货成功"），按文案判定事件类型，
+            # 以便用户可分别订阅/取消「发货失败」「发货成功」通知。
+            _evt = 'delivery_success' if '成功' in str(error_message) and '失败' not in str(error_message) else 'delivery_failed'
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type=_evt
+            )
 
             if not notifications:
                 logger.warning("未配置消息通知，跳过自动发货通知")
