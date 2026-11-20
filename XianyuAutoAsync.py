@@ -8027,7 +8027,19 @@ class XianyuLive:
             parse_sold_order,
         )
 
-        rate_content = db_manager.get_system_setting('auto_rate_content') or '感谢惠顾，欢迎下次光临！'
+        # 默认评价文案：与前端「买家互动」页保持一致，读 auto_rate_template
+        # （旧版本曾误读一个从未被写入的 auto_rate_content 键，导致用户设置的
+        #  文案不生效、始终用兜底文案评价）。这里优先读 auto_rate_template，
+        #  兼容历史 auto_rate_content，最后回退到统一兜底文案。
+        try:
+            from app.reply_server import DEFAULT_RATE_TEMPLATE as _DEFAULT_RATE_TPL
+        except Exception:
+            _DEFAULT_RATE_TPL = '宝贝收到了，很满意，感谢老板，欢迎下次再来！'
+        rate_content = (
+            str(db_manager.get_system_setting('auto_rate_template') or '').strip()
+            or str(db_manager.get_system_setting('auto_rate_content') or '').strip()
+            or _DEFAULT_RATE_TPL
+        )
         rated = 0
         flowered = 0
 
@@ -8055,7 +8067,9 @@ class XianyuLive:
                             result = await api.create_rate([order_id], feedback=rate_content, rate=1)
                             if result.get('success'):
                                 rated += 1
-                                logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价")
+                                logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价，文案: {rate_content!r}")
+                            else:
+                                logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价未成功，返回: {result}")
                         except SellerApiError as exc:
                             logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价失败: {exc}")
                     self._auto_rated_orders.add(order_id)
