@@ -1709,6 +1709,7 @@ class XianyuLive:
             receiver_address = None
             real_buyer_id = None
             real_item_title = None
+            real_item_id = None
             real_values = self._pending_order_real_values.pop(order_id, None)
             if real_values:
                 amount = real_values.get("amount") or None
@@ -1722,14 +1723,28 @@ class XianyuLive:
                 receiver_address = real_values.get("receiver_address") or None
                 real_buyer_id = real_values.get("buyer_id") or None
                 real_item_title = real_values.get("item_title") or None
+                real_item_id = real_values.get("item_id") or None
 
             existing_order = db_manager.get_order_by_id(order_id)
-            snapshot_item_id = item_id
+            # 优先使用卖家端接口返回的真实 item_id：它来自 sold.get 的 commonData.itemId，
+            # 是权威值。传入的 item_id 参数可能来自消息提取，存在把 'xxx@goofish'
+            # （买家用户ID）或 'xxx.PNM'（消息ID）误当商品ID的问题，不可信。
+            authoritative_item_id = real_item_id or item_id
+            snapshot_item_id = authoritative_item_id
             snapshot_buyer_id = real_buyer_id or buyer_id
             snapshot_quantity = str(buy_num) if buy_num else None
             snapshot_created_at = created_at
             if existing_order:
-                snapshot_item_id = item_id if not existing_order.get("item_id") else None
+                existing_item_id = (existing_order.get("item_id") or "").strip()
+                if real_item_id:
+                    # 有权威值：仅当与库里不同才更新（可纠正历史被污染的值）
+                    snapshot_item_id = real_item_id if real_item_id != existing_item_id else None
+                elif not existing_item_id:
+                    # 无权威值且库里为空：才用传入的兜底值写入
+                    snapshot_item_id = item_id
+                else:
+                    # 无权威值且库里已有值：不覆盖
+                    snapshot_item_id = None
                 existing_buyer_id = (existing_order.get("buyer_id") or "").strip()
                 if real_buyer_id and (not existing_buyer_id or existing_buyer_id == "unknown_user"):
                     # 卖家端真实数据可纠正快照兜底写入的 unknown_user
@@ -1759,15 +1774,17 @@ class XianyuLive:
             )
             if saved:
                 # 商品标题只从卖家端来，交易卡片里没有；回填 item_info 供订单列表展示
-                if item_id and real_item_title:
+                # 用权威 item_id（真实卖家端值优先），避免把标题挂到被污染的商品ID下
+                title_item_id = real_item_id or item_id
+                if title_item_id and real_item_title:
                     try:
-                        db_manager.upsert_item_title(self.cookie_id, item_id, real_item_title)
+                        db_manager.upsert_item_title(self.cookie_id, title_item_id, real_item_title)
                     except Exception as title_err:
-                        logger.debug(f"【{self.cookie_id}】回填商品标题失败 {item_id}: {self._safe_str(title_err)}")
+                        logger.debug(f"【{self.cookie_id}】回填商品标题失败 {title_item_id}: {self._safe_str(title_err)}")
                 source = "卖家端接口" if real_values else "交易卡片"
                 logger.info(
                     f"【{self.cookie_id}】已保存订单快照（金额来源: {source}）: "
-                    f"order_id={order_id}, item_id={item_id}, buyer_id={buyer_id}, status={order_status}"
+                    f"order_id={order_id}, item_id={snapshot_item_id or item_id}, buyer_id={buyer_id}, status={order_status}"
                 )
             return saved
         except Exception as e:
@@ -4398,11 +4415,17 @@ class XianyuLive:
             # 方法1: 从message["1"]中提取（如果是字符串格式）
             message_1 = message.get('1')
             if isinstance(message_1, str):
-                # 尝试从字符串中提取数字ID
-                id_match = re.search(r'(\d{10,})', message_1)
-                if id_match:
-                    logger.info(f"从message[1]字符串中提取商品ID: {id_match.group(1)}")
-                    return id_match.group(1)
+                # 注意：message["1"] 为字符串时常见两种形态，都不是商品ID：
+                #   1) 'xxx@goofish'   —— @ 前是买家/对方用户ID
+                #   2) 'xxx.PNM'       —— 消息ID（PNM/图片消息标识）
+                # 仅凭纯数字无法区分「商品ID」与「用户ID」（都是10+位数字），
+                # 因此这里只处理不带 @ 后缀、且是纯数字的形态；带 @goofish 的一律
+                # 视为用户ID跳过。裸正则把 @ 前的用户ID误当商品ID，会导致订单快照
+                # item_id 写成用户ID，后续自动发货比对「商品归属」不匹配而被拒绝。
+                stripped = message_1.strip()
+                if '@' not in stripped and '.' not in stripped and re.fullmatch(r'\d{10,}', stripped):
+                    logger.info(f"从message[1]字符串中提取商品ID: {stripped}")
+                    return stripped
 
             # 方法2: 从message["3"]中提取
             message_3 = message.get('3', {})
