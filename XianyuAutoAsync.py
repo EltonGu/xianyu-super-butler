@@ -8043,6 +8043,20 @@ class XianyuLive:
         rated = 0
         flowered = 0
 
+        # 错开节奏：逐个动作之间随机等待若干秒，避免同一时间对多个买家密集
+        # 提交评价/求花（既像机器人、易触发平台风控，也不自然）。下限 0 表示
+        # 不等待。可通过环境变量微调范围。
+        try:
+            _stagger_min = float(os.getenv('BUYER_INTERACTION_STAGGER_MIN', '5'))
+        except (TypeError, ValueError):
+            _stagger_min = 5.0
+        try:
+            _stagger_max = float(os.getenv('BUYER_INTERACTION_STAGGER_MAX', '30'))
+        except (TypeError, ValueError):
+            _stagger_max = 30.0
+        _stagger_min = max(0.0, _stagger_min)
+        _stagger_max = max(_stagger_min, _stagger_max)
+
         api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
         try:
             try:
@@ -8053,6 +8067,9 @@ class XianyuLive:
                 logger.debug(f"【{self.cookie_id}】查询已完结订单失败: {exc}")
                 return {'rated': 0, 'flowered': 0}
 
+            # 先收集本轮要做出的动作计划，再逐个执行并在动作之间随机错开，
+            # 这样能精确知道「后面还有没有动作要发」，避免多余等待。
+            pending_actions = []  # (kind, order_id)
             for item in batch.get('items') or []:
                 parsed = parse_sold_order(item)
                 order_id = parsed.get('order_id')
@@ -8060,29 +8077,58 @@ class XianyuLive:
                     continue
                 actions = parsed.get('trade_actions') or []
 
+                # 评价
                 if rate_on and order_id not in self._auto_rated_orders:
+                    self._auto_rated_orders.add(order_id)
                     # sellerRateStatus 为 4 表示已评价过
                     if parsed.get('seller_rate_status') != 4:
-                        try:
-                            result = await api.create_rate([order_id], feedback=rate_content, rate=1)
-                            if result.get('success'):
-                                rated += 1
-                                logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价，文案: {rate_content!r}")
-                            else:
-                                logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价未成功，返回: {result}")
-                        except SellerApiError as exc:
-                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价失败: {exc}")
-                    self._auto_rated_orders.add(order_id)
+                        pending_actions.append(('rate', order_id))
 
+                # 求花
                 if flower_on and order_id not in self._auto_flowered_orders:
-                    if 'REQUIRE_FLOWER' in actions:
-                        try:
-                            await api.require_flower(order_id)
-                            flowered += 1
-                            logger.info(f"【{self.cookie_id}】订单 {order_id} 已发送求花")
-                        except SellerApiError as exc:
-                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 求花失败: {exc}")
                     self._auto_flowered_orders.add(order_id)
+                    if 'REQUIRE_FLOWER' in actions:
+                        pending_actions.append(('flower', order_id))
+
+            total_actions = len(pending_actions)
+            for idx, (kind, order_id) in enumerate(pending_actions):
+                # 每个动作之前（不是第一个）随机错开
+                if idx > 0 and _stagger_max > 0:
+                    delay = random.uniform(_stagger_min, _stagger_max)
+                    logger.info(
+                        f"【{self.cookie_id}】买家互动错峰：等待 {delay:.1f} 秒后处理下一个动作"
+                        f"（{idx + 1}/{total_actions}）"
+                    )
+                    await self._interruptible_sleep(delay)
+
+                if kind == 'rate':
+                    try:
+                        result = await api.create_rate([order_id], feedback=rate_content, rate=1)
+                        if result.get('success'):
+                            rated += 1
+                            logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价，文案: {rate_content!r}")
+                        else:
+                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价未成功，返回: {result}")
+                    except SellerApiError as exc:
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价失败: {exc}")
+                elif kind == 'flower':
+                    try:
+                        await api.require_flower(order_id)
+                        flowered += 1
+                        logger.info(f"【{self.cookie_id}】订单 {order_id} 已发送求花")
+                    except SellerApiError as exc:
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 求花失败: {exc}")
+
+                # 若动作导致风控冷却，后续动作中止，交由下一轮处理
+                from utils import risk_control
+                guard = risk_control.registry.get(self.cookie_id)
+                if guard.is_blocked:
+                    remaining = total_actions - (idx + 1)
+                    if remaining > 0:
+                        logger.warning(
+                            f"【{self.cookie_id}】买家互动命中风控冷却，中止本轮剩余 {remaining} 个动作"
+                        )
+                    break
 
             if api.cookies_str and api.cookies_str != self.cookies_str:
                 self.cookies_str = api.cookies_str
