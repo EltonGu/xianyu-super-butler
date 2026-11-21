@@ -35,6 +35,7 @@ import {
   getShippingRules,
   saveItemDeliveryConfig,
   polishItems,
+  refreshItemDetail,
   syncItemsFromAccount,
   updateItemDetail,
   updateItemMultiQuantity,
@@ -199,6 +200,7 @@ const ItemList: React.FC = () => {
 
   const [detailItem, setDetailItem] = useState<Item | null>(null);
   const [itemDetail, setItemDetail] = useState('');
+  const [refreshingDetail, setRefreshingDetail] = useState(false);
   const [deliveryItem, setDeliveryItem] = useState<Item | null>(null);
   const [deliveryLoading, setDeliveryLoading] = useState(false);
   const [deliveryForm, setDeliveryForm] = useState<DeliveryForm>({
@@ -443,6 +445,30 @@ const ItemList: React.FC = () => {
       setNotice({ type: 'error', message: error instanceof Error ? error.message : '保存失败' });
     } finally {
       setSavingKey('');
+    }
+  };
+
+  const handleRefreshDetail = async () => {
+    if (!detailItem) return;
+    const confirmed = await confirmAction(
+      '将从闲鱼重新抓取该商品的详情文案，并覆盖本地已保存的详情（含手动编辑的内容）。卡密绑定和自动发货不受影响。确定继续吗？',
+      { title: '从闲鱼刷新详情', confirmLabel: '刷新并覆盖' },
+    );
+    if (!confirmed) return;
+    const key = itemKey(detailItem);
+    setRefreshingDetail(true);
+    try {
+      const result = await refreshItemDetail(detailItem.cookie_id, detailItem.item_id);
+      const fresh = result?.item_detail ?? '';
+      setItemDetail(fresh);
+      setItems(current => current.map(item =>
+        itemKey(item) === key ? { ...item, item_detail: fresh } : item,
+      ));
+      setNotice({ type: 'success', message: `详情已刷新（${result?.length ?? fresh.length} 字），可直接保存或继续编辑` });
+    } catch (error) {
+      setNotice({ type: 'error', message: error instanceof Error ? error.message : '刷新失败' });
+    } finally {
+      setRefreshingDetail(false);
     }
   };
 
@@ -1326,8 +1352,18 @@ const ItemList: React.FC = () => {
               <button type="button" onClick={() => setDetailItem(null)} className="ios-btn-secondary rounded-md px-4 py-2.5">取消</button>
               <button
                 type="button"
+                onClick={handleRefreshDetail}
+                disabled={Boolean(savingKey) || refreshingDetail}
+                className="ios-btn-secondary flex items-center gap-2 rounded-md px-4 py-2.5"
+                title="从闲鱼重新抓取详情并覆盖本地内容"
+              >
+                {refreshingDetail ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                {refreshingDetail ? '刷新中' : '刷新详情'}
+              </button>
+              <button
+                type="button"
                 onClick={handleSaveDetail}
-                disabled={Boolean(savingKey)}
+                disabled={Boolean(savingKey) || refreshingDetail}
                 className="ios-btn-primary flex items-center gap-2 rounded-md px-4 py-2.5"
               >
                 {savingKey ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
