@@ -6002,11 +6002,39 @@ class XianyuLive:
                         if not cookie_info:
                             logger.warning(f"Cookie ID {self.cookie_id} 不存在于cookies表中，丢弃订单 {order_id}")
                         else:
+                            # 关键防护：item_id / buyer_id 优先用卖家端接口返回的权威值。
+                            # 外部传入的 item_id/buyer_id 来自消息文本提取，可能是
+                            # '工作台通知'的 senderUserId、卖家自己的 cookie_id、
+                            # 'xxx@goofish'/'xxx.PNM' 等非买家/非商品值。历史上这类脏值
+                            # 会覆盖订单正确的 item_id/buyer_id，导致后续自动发货时
+                            # "商品归属不一致 / 买家归属不一致"被拒绝。
+                            real_item_id = result.get('item_id')
+                            real_buyer_id = result.get('buyer_id')
+                            existing_order_for_guard = db_manager.get_order_by_id(order_id)
+                            safe_item_id = item_id
+                            safe_buyer_id = buyer_id
+                            if real_item_id:
+                                safe_item_id = real_item_id
+                            elif existing_order_for_guard and (existing_order_for_guard.get('item_id') or '').strip():
+                                # 无权威值但库里已有 item_id：不覆盖，避免脏值污染
+                                safe_item_id = None
+                            if real_buyer_id:
+                                safe_buyer_id = real_buyer_id
+                            elif existing_order_for_guard and (existing_order_for_guard.get('buyer_id') or '').strip() \
+                                    and (existing_order_for_guard.get('buyer_id') or '').strip() != 'unknown_user':
+                                # 无权威值但库里已有可信 buyer_id：不覆盖
+                                safe_buyer_id = None
+                            if (real_item_id and item_id and str(real_item_id) != str(item_id)) or \
+                                    (real_buyer_id and buyer_id and str(real_buyer_id) != str(buyer_id)):
+                                logger.warning(
+                                    f"【{self.cookie_id}】订单 {order_id} 使用卖家端权威值纠正归属: "
+                                    f"item_id {item_id} -> {real_item_id}, buyer_id {buyer_id} -> {real_buyer_id}"
+                                )
                             # 先保存订单基本信息（包含时间和收货人信息）
                             success = db_manager.insert_or_update_order(
                                 order_id=order_id,
-                                item_id=item_id,
-                                buyer_id=buyer_id,
+                                item_id=safe_item_id,
+                                buyer_id=safe_buyer_id,
                                 spec_name=spec_name,
                                 spec_value=spec_value,
                                 quantity=quantity,

@@ -170,7 +170,7 @@ class DBManager:
                 ai_enabled BOOLEAN DEFAULT FALSE,
                 model_name TEXT DEFAULT 'qwen-plus',
                 api_key TEXT,
-                base_url TEXT DEFAULT 'https://ai.corleom.com/v1',
+                base_url TEXT DEFAULT '',
                 user_agent TEXT,
                 max_discount_percent INTEGER DEFAULT 10,
                 max_discount_amount INTEGER DEFAULT 100,
@@ -2836,7 +2836,7 @@ class DBManager:
                     settings.get('ai_enabled', False),
                     settings.get('model_name', 'qwen-plus'),
                     settings.get('api_key', ''),
-                    settings.get('base_url', 'https://ai.corleom.com/v1'),
+                    settings.get('base_url', ''),
                     settings.get('user_agent', ''),
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
@@ -2861,7 +2861,7 @@ class DBManager:
         则从系统设置中读取全局AI配置作为默认值
         """
         # 默认值常量，用于判断是否使用系统设置
-        DEFAULT_BASE_URL = 'https://ai.corleom.com/v1'
+        DEFAULT_BASE_URL = ''
         DEFAULT_MODEL = 'qwen-plus'
         
         with self.lock:
@@ -2929,7 +2929,7 @@ class DBManager:
                     'ai_enabled': False,
                     'model_name': 'qwen-plus',
                     'api_key': '',
-                    'base_url': 'https://ai.corleom.com/v1',
+                    'base_url': '',
                     'user_agent': '',
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
@@ -7265,12 +7265,46 @@ class DBManager:
                     update_fields = []
                     update_values = []
 
+                    # ---- 归属字段防污染防线 ----
+                    # 读取库中已有的 item_id/buyer_id，防止脏值覆盖正确值。
+                    # 脏值来源：从消息文本里误把 '工作台通知' 的 senderUserId、
+                    # 卖家自己的 cookie_id、'xxx@goofish'/'xxx.PNM' 等当成商品/买家ID。
+                    cursor.execute("SELECT item_id, buyer_id FROM orders WHERE order_id = ?", (order_id,))
+                    _row = cursor.fetchone()
+                    _cur_item_id = (_row[0] or "").strip() if _row else ""
+                    _cur_buyer_id = (_row[1] or "").strip() if _row else ""
+
+                    def _looks_polluted(v, existing_v):
+                        """判断新值是否是明显不该写入的脏值。"""
+                        if not v:
+                            return False
+                        s = str(v).strip()
+                        # 形如 xxx@goofish / xxx.PNM 的原始串不是纯数字ID
+                        if "@" in s or ".PNM" in s:
+                            return True
+                        # 卖家自己的 cookie_id 被当成买家/商品（仅当库里已有不同的可信值时才拦）
+                        if cookie_id and s == str(cookie_id) and existing_v and existing_v != s:
+                            return True
+                        return False
+
                     if item_id is not None:
-                        update_fields.append("item_id = ?")
-                        update_values.append(item_id)
+                        if _looks_polluted(item_id, _cur_item_id) and _cur_item_id:
+                            logger.warning(
+                                f"订单 {order_id} 拒绝用疑似脏值覆盖 item_id: "
+                                f"{_cur_item_id} -> {item_id!r}（疑似消息误提取）"
+                            )
+                        else:
+                            update_fields.append("item_id = ?")
+                            update_values.append(item_id)
                     if buyer_id is not None:
-                        update_fields.append("buyer_id = ?")
-                        update_values.append(buyer_id)
+                        if _looks_polluted(buyer_id, _cur_buyer_id) and _cur_buyer_id:
+                            logger.warning(
+                                f"订单 {order_id} 拒绝用疑似脏值覆盖 buyer_id: "
+                                f"{_cur_buyer_id} -> {buyer_id!r}（疑似消息误提取）"
+                            )
+                        else:
+                            update_fields.append("buyer_id = ?")
+                            update_values.append(buyer_id)
                     if spec_name is not None:
                         update_fields.append("spec_name = ?")
                         update_values.append(spec_name)

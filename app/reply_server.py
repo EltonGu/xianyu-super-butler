@@ -1399,6 +1399,28 @@ def _is_account_connection_alive(instance) -> bool:
     return not closed
 
 
+def _get_instance_ws_state(cookie_id: str) -> str:
+    """给手动发货失败打诊断用的可读连接状态（不抛异常）。"""
+    try:
+        from XianyuAutoAsync import XianyuLive
+        instance = XianyuLive.get_instance(cookie_id)
+        if instance is None:
+            return "诊断: instance=None（实例未注册）"
+        state = getattr(instance, 'connection_state', None)
+        state_value = getattr(state, 'value', state)
+        ws = getattr(instance, 'ws', None)
+        if ws is None:
+            return f"诊断: connection_state={state_value!r}, ws=None"
+        closed = getattr(ws, 'closed', 'N/A')
+        alive = _is_account_connection_alive(instance)
+        return (
+            f"诊断: connection_state={state_value!r}, ws_type={type(ws).__name__}, "
+            f"ws.closed={closed!r}, alive={alive}"
+        )
+    except Exception as e:  # 诊断绝不能影响主流程
+        return f"诊断失败: {e}"
+
+
 async def _run_on_account_loop(cookie_id: str, operation):
     manager = cookie_manager.manager
     if manager is None or not manager.loop.is_running():
@@ -9106,6 +9128,12 @@ async def manual_ship_orders(
                     # 必须有运行中的实例（需要WebSocket发送消息）
                     live_instance = XianyuLive.get_instance(cookie_id)
                     if not live_instance:
+                        _ws_state = _get_instance_ws_state(cookie_id)
+                        log_with_user(
+                            'warning',
+                            f"手动发货跳过: 账号 {cookie_id} 无运行实例（实例未注册）。{_ws_state}",
+                            current_user,
+                        )
                         results.append({
                             'order_id': order_id,
                             'success': False,
@@ -9114,14 +9142,23 @@ async def manual_ship_orders(
                         failed_count += 1
                         continue
 
-                    if not live_instance.ws or live_instance.ws.closed:
-                        results.append({
-                            'order_id': order_id,
-                            'success': False,
-                            'message': '该账号WebSocket连接已断开，无法发送消息。请等待重连后重试。'
-                        })
-                        failed_count += 1
-                        continue
+                    if not _is_account_connection_alive(live_instance):
+                        _ws_state = _get_instance_ws_state(cookie_id)
+                        log_with_user(
+                            'warning',
+                            f"手动发货跳过: 账号 {cookie_id} 连接不可用。{_ws_state}",
+                            current_user,
+                        )
+                        # 给一次极短的自动重连宽限（多数是心跳/重连瞬间，1~2 秒即恢复）
+                        await asyncio.sleep(1.5)
+                        if not _is_account_connection_alive(live_instance):
+                            results.append({
+                                'order_id': order_id,
+                                'success': False,
+                                'message': '该账号WebSocket连接已断开，无法发送消息。请等待重连后重试。'
+                            })
+                            failed_count += 1
+                            continue
 
                     # 查找与买家的chat_id（优先从订单记录获取，回退到AI对话记录）
                     chat_id = order.get('chat_id') or ''
