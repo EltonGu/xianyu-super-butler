@@ -8067,6 +8067,7 @@ class XianyuLive:
             SellerApiError,
             parse_sold_order,
         )
+        from utils.buyer_interaction_actions import build_interaction_actions
 
         # 默认评价文案：与前端「买家互动」页保持一致，读 auto_rate_template
         # （旧版本曾误读一个从未被写入的 auto_rate_content 键，导致用户设置的
@@ -8100,8 +8101,11 @@ class XianyuLive:
 
         api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
         try:
+            # 全量翻页拉取所有成功订单，而不只是第一页。原先只拉首页 50 条，
+            # 导致用户积压的历史待评价订单（超出首页）永远扫不到、不会自动评价。
+            # iter_sold_orders 以 next_page 为终止条件逐页拉取，并内置重试。
             try:
-                batch = await api.get_sold_orders(
+                raw_items = await api.iter_sold_orders(
                     query_code='TRADE_SUCCESS', rows_per_page=50
                 )
             except SellerApiError as exc:
@@ -8110,26 +8114,14 @@ class XianyuLive:
 
             # 先收集本轮要做出的动作计划，再逐个执行并在动作之间随机错开，
             # 这样能精确知道「后面还有没有动作要发」，避免多余等待。
-            pending_actions = []  # (kind, order_id)
-            for item in batch.get('items') or []:
-                parsed = parse_sold_order(item)
-                order_id = parsed.get('order_id')
-                if not order_id:
-                    continue
-                actions = parsed.get('trade_actions') or []
-
-                # 评价
-                if rate_on and order_id not in self._auto_rated_orders:
-                    self._auto_rated_orders.add(order_id)
-                    # sellerRateStatus 为 4 表示已评价过
-                    if parsed.get('seller_rate_status') != 4:
-                        pending_actions.append(('rate', order_id))
-
-                # 求花
-                if flower_on and order_id not in self._auto_flowered_orders:
-                    self._auto_flowered_orders.add(order_id)
-                    if 'REQUIRE_FLOWER' in actions:
-                        pending_actions.append(('flower', order_id))
+            parsed_orders = [parse_sold_order(item) for item in raw_items or []]
+            pending_actions = build_interaction_actions(
+                parsed_orders,
+                rate_on=rate_on,
+                flower_on=flower_on,
+                rated_set=self._auto_rated_orders,
+                flowered_set=self._auto_flowered_orders,
+            )
 
             total_actions = len(pending_actions)
             for idx, (kind, order_id) in enumerate(pending_actions):
