@@ -1709,6 +1709,7 @@ class XianyuLive:
             receiver_address = None
             real_buyer_id = None
             real_item_title = None
+            real_item_id = None
             real_values = self._pending_order_real_values.pop(order_id, None)
             if real_values:
                 amount = real_values.get("amount") or None
@@ -1722,14 +1723,28 @@ class XianyuLive:
                 receiver_address = real_values.get("receiver_address") or None
                 real_buyer_id = real_values.get("buyer_id") or None
                 real_item_title = real_values.get("item_title") or None
+                real_item_id = real_values.get("item_id") or None
 
             existing_order = db_manager.get_order_by_id(order_id)
-            snapshot_item_id = item_id
+            # 优先使用卖家端接口返回的真实 item_id：它来自 sold.get 的 commonData.itemId，
+            # 是权威值。传入的 item_id 参数可能来自消息提取，存在把 'xxx@goofish'
+            # （买家用户ID）或 'xxx.PNM'（消息ID）误当商品ID的问题，不可信。
+            authoritative_item_id = real_item_id or item_id
+            snapshot_item_id = authoritative_item_id
             snapshot_buyer_id = real_buyer_id or buyer_id
             snapshot_quantity = str(buy_num) if buy_num else None
             snapshot_created_at = created_at
             if existing_order:
-                snapshot_item_id = item_id if not existing_order.get("item_id") else None
+                existing_item_id = (existing_order.get("item_id") or "").strip()
+                if real_item_id:
+                    # 有权威值：仅当与库里不同才更新（可纠正历史被污染的值）
+                    snapshot_item_id = real_item_id if real_item_id != existing_item_id else None
+                elif not existing_item_id:
+                    # 无权威值且库里为空：才用传入的兜底值写入
+                    snapshot_item_id = item_id
+                else:
+                    # 无权威值且库里已有值：不覆盖
+                    snapshot_item_id = None
                 existing_buyer_id = (existing_order.get("buyer_id") or "").strip()
                 if real_buyer_id and (not existing_buyer_id or existing_buyer_id == "unknown_user"):
                     # 卖家端真实数据可纠正快照兜底写入的 unknown_user
@@ -1759,15 +1774,17 @@ class XianyuLive:
             )
             if saved:
                 # 商品标题只从卖家端来，交易卡片里没有；回填 item_info 供订单列表展示
-                if item_id and real_item_title:
+                # 用权威 item_id（真实卖家端值优先），避免把标题挂到被污染的商品ID下
+                title_item_id = real_item_id or item_id
+                if title_item_id and real_item_title:
                     try:
-                        db_manager.upsert_item_title(self.cookie_id, item_id, real_item_title)
+                        db_manager.upsert_item_title(self.cookie_id, title_item_id, real_item_title)
                     except Exception as title_err:
-                        logger.debug(f"【{self.cookie_id}】回填商品标题失败 {item_id}: {self._safe_str(title_err)}")
+                        logger.debug(f"【{self.cookie_id}】回填商品标题失败 {title_item_id}: {self._safe_str(title_err)}")
                 source = "卖家端接口" if real_values else "交易卡片"
                 logger.info(
                     f"【{self.cookie_id}】已保存订单快照（金额来源: {source}）: "
-                    f"order_id={order_id}, item_id={item_id}, buyer_id={buyer_id}, status={order_status}"
+                    f"order_id={order_id}, item_id={snapshot_item_id or item_id}, buyer_id={buyer_id}, status={order_status}"
                 )
             return saved
         except Exception as e:
@@ -4398,11 +4415,17 @@ class XianyuLive:
             # 方法1: 从message["1"]中提取（如果是字符串格式）
             message_1 = message.get('1')
             if isinstance(message_1, str):
-                # 尝试从字符串中提取数字ID
-                id_match = re.search(r'(\d{10,})', message_1)
-                if id_match:
-                    logger.info(f"从message[1]字符串中提取商品ID: {id_match.group(1)}")
-                    return id_match.group(1)
+                # 注意：message["1"] 为字符串时常见两种形态，都不是商品ID：
+                #   1) 'xxx@goofish'   —— @ 前是买家/对方用户ID
+                #   2) 'xxx.PNM'       —— 消息ID（PNM/图片消息标识）
+                # 仅凭纯数字无法区分「商品ID」与「用户ID」（都是10+位数字），
+                # 因此这里只处理不带 @ 后缀、且是纯数字的形态；带 @goofish 的一律
+                # 视为用户ID跳过。裸正则把 @ 前的用户ID误当商品ID，会导致订单快照
+                # item_id 写成用户ID，后续自动发货比对「商品归属」不匹配而被拒绝。
+                stripped = message_1.strip()
+                if '@' not in stripped and '.' not in stripped and re.fullmatch(r'\d{10,}', stripped):
+                    logger.info(f"从message[1]字符串中提取商品ID: {stripped}")
+                    return stripped
 
             # 方法2: 从message["3"]中提取
             message_3 = message.get('3', {})
@@ -4901,7 +4924,9 @@ class XianyuLive:
         try:
             from app.db_manager import db_manager
 
-            notifications = db_manager.get_account_notifications(self.cookie_id) or []
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='delivery_timeout'
+            ) or []
         except Exception as e:
             logger.error(f"📱 读取通知渠道失败: {self._safe_str(e)}")
             return 0
@@ -4989,10 +5014,17 @@ class XianyuLive:
             logger.info(f"📱 开始发送消息通知 - 账号: {self.cookie_id}, 买家: {send_user_name}")
 
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            # 传入 event_type='buyer_message' 以便按用户在「买家消息」事件上的订阅过滤。
+            # 之前漏传该参数，导致无论用户是否勾选/取消「买家消息」都会推送；
+            # 取消订阅后依然收到买家消息通知即源于此。
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='buyer_message'
+            )
 
             if not notifications:
-                logger.warning(f"📱 账号 {self.cookie_id} 未配置消息通知，跳过通知发送")
+                logger.info(
+                    f"📱 账号 {self.cookie_id} 未订阅「买家消息」通知或未配置渠道，跳过通知发送"
+                )
                 return
 
             logger.info(f"📱 找到 {len(notifications)} 个通知渠道配置")
@@ -5197,7 +5229,11 @@ class XianyuLive:
             logger.info("📱 Bark通知 - 开始处理")
 
             # 解析配置
-            server_url = config_data.get('server_url', 'https://api.day.app').rstrip('/')
+            # server_url 可能被存成空字符串（前端留空/清空后保存），此时
+            # dict.get 的默认值不会生效，会让请求地址退化成相对路径 "/push"
+            # 导致 aiohttp 抛异常。这里显式兜底到官方服务器地址。
+            server_url = (config_data.get('server_url') or '').strip() or 'https://api.day.app'
+            server_url = server_url.rstrip('/')
             device_key = config_data.get('device_key', '')
             title = config_data.get('title', '闲鱼自动回复通知')
             sound = config_data.get('sound', 'default')
@@ -5557,10 +5593,12 @@ class XianyuLive:
             from app.db_manager import db_manager
 
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type='cookie_invalid'
+            )
 
             if not notifications:
-                logger.warning("未配置消息通知，跳过Token刷新通知")
+                logger.info("未订阅「账号异常」通知，跳过Token刷新通知")
                 return
 
             # 构造通知消息
@@ -5721,8 +5759,13 @@ class XianyuLive:
         try:
             from app.db_manager import db_manager
 
+            # 该方法既用于失败也用于成功（如"发货成功"），按文案判定事件类型，
+            # 以便用户可分别订阅/取消「发货失败」「发货成功」通知。
+            _evt = 'delivery_success' if '成功' in str(error_message) and '失败' not in str(error_message) else 'delivery_failed'
             # 获取当前账号的通知配置
-            notifications = db_manager.get_account_notifications(self.cookie_id)
+            notifications = db_manager.get_account_notifications(
+                self.cookie_id, event_type=_evt
+            )
 
             if not notifications:
                 logger.warning("未配置消息通知，跳过自动发货通知")
@@ -5959,11 +6002,39 @@ class XianyuLive:
                         if not cookie_info:
                             logger.warning(f"Cookie ID {self.cookie_id} 不存在于cookies表中，丢弃订单 {order_id}")
                         else:
+                            # 关键防护：item_id / buyer_id 优先用卖家端接口返回的权威值。
+                            # 外部传入的 item_id/buyer_id 来自消息文本提取，可能是
+                            # '工作台通知'的 senderUserId、卖家自己的 cookie_id、
+                            # 'xxx@goofish'/'xxx.PNM' 等非买家/非商品值。历史上这类脏值
+                            # 会覆盖订单正确的 item_id/buyer_id，导致后续自动发货时
+                            # "商品归属不一致 / 买家归属不一致"被拒绝。
+                            real_item_id = result.get('item_id')
+                            real_buyer_id = result.get('buyer_id')
+                            existing_order_for_guard = db_manager.get_order_by_id(order_id)
+                            safe_item_id = item_id
+                            safe_buyer_id = buyer_id
+                            if real_item_id:
+                                safe_item_id = real_item_id
+                            elif existing_order_for_guard and (existing_order_for_guard.get('item_id') or '').strip():
+                                # 无权威值但库里已有 item_id：不覆盖，避免脏值污染
+                                safe_item_id = None
+                            if real_buyer_id:
+                                safe_buyer_id = real_buyer_id
+                            elif existing_order_for_guard and (existing_order_for_guard.get('buyer_id') or '').strip() \
+                                    and (existing_order_for_guard.get('buyer_id') or '').strip() != 'unknown_user':
+                                # 无权威值但库里已有可信 buyer_id：不覆盖
+                                safe_buyer_id = None
+                            if (real_item_id and item_id and str(real_item_id) != str(item_id)) or \
+                                    (real_buyer_id and buyer_id and str(real_buyer_id) != str(buyer_id)):
+                                logger.warning(
+                                    f"【{self.cookie_id}】订单 {order_id} 使用卖家端权威值纠正归属: "
+                                    f"item_id {item_id} -> {real_item_id}, buyer_id {buyer_id} -> {real_buyer_id}"
+                                )
                             # 先保存订单基本信息（包含时间和收货人信息）
                             success = db_manager.insert_or_update_order(
                                 order_id=order_id,
-                                item_id=item_id,
-                                buyer_id=buyer_id,
+                                item_id=safe_item_id,
+                                buyer_id=safe_buyer_id,
                                 spec_name=spec_name,
                                 spec_value=spec_value,
                                 quantity=quantity,
@@ -7984,9 +8055,35 @@ class XianyuLive:
             parse_sold_order,
         )
 
-        rate_content = db_manager.get_system_setting('auto_rate_content') or '感谢惠顾，欢迎下次光临！'
+        # 默认评价文案：与前端「买家互动」页保持一致，读 auto_rate_template
+        # （旧版本曾误读一个从未被写入的 auto_rate_content 键，导致用户设置的
+        #  文案不生效、始终用兜底文案评价）。这里优先读 auto_rate_template，
+        #  兼容历史 auto_rate_content，最后回退到统一兜底文案。
+        try:
+            from app.reply_server import DEFAULT_RATE_TEMPLATE as _DEFAULT_RATE_TPL
+        except Exception:
+            _DEFAULT_RATE_TPL = '宝贝收到了，很满意，感谢老板，欢迎下次再来！'
+        rate_content = (
+            str(db_manager.get_system_setting('auto_rate_template') or '').strip()
+            or str(db_manager.get_system_setting('auto_rate_content') or '').strip()
+            or _DEFAULT_RATE_TPL
+        )
         rated = 0
         flowered = 0
+
+        # 错开节奏：逐个动作之间随机等待若干秒，避免同一时间对多个买家密集
+        # 提交评价/求花（既像机器人、易触发平台风控，也不自然）。下限 0 表示
+        # 不等待。可通过环境变量微调范围。
+        try:
+            _stagger_min = float(os.getenv('BUYER_INTERACTION_STAGGER_MIN', '5'))
+        except (TypeError, ValueError):
+            _stagger_min = 5.0
+        try:
+            _stagger_max = float(os.getenv('BUYER_INTERACTION_STAGGER_MAX', '30'))
+        except (TypeError, ValueError):
+            _stagger_max = 30.0
+        _stagger_min = max(0.0, _stagger_min)
+        _stagger_max = max(_stagger_min, _stagger_max)
 
         api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
         try:
@@ -7998,6 +8095,9 @@ class XianyuLive:
                 logger.debug(f"【{self.cookie_id}】查询已完结订单失败: {exc}")
                 return {'rated': 0, 'flowered': 0}
 
+            # 先收集本轮要做出的动作计划，再逐个执行并在动作之间随机错开，
+            # 这样能精确知道「后面还有没有动作要发」，避免多余等待。
+            pending_actions = []  # (kind, order_id)
             for item in batch.get('items') or []:
                 parsed = parse_sold_order(item)
                 order_id = parsed.get('order_id')
@@ -8005,27 +8105,58 @@ class XianyuLive:
                     continue
                 actions = parsed.get('trade_actions') or []
 
+                # 评价
                 if rate_on and order_id not in self._auto_rated_orders:
+                    self._auto_rated_orders.add(order_id)
                     # sellerRateStatus 为 4 表示已评价过
                     if parsed.get('seller_rate_status') != 4:
-                        try:
-                            result = await api.create_rate([order_id], feedback=rate_content, rate=1)
-                            if result.get('success'):
-                                rated += 1
-                                logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价")
-                        except SellerApiError as exc:
-                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价失败: {exc}")
-                    self._auto_rated_orders.add(order_id)
+                        pending_actions.append(('rate', order_id))
 
+                # 求花
                 if flower_on and order_id not in self._auto_flowered_orders:
-                    if 'REQUIRE_FLOWER' in actions:
-                        try:
-                            await api.require_flower(order_id)
-                            flowered += 1
-                            logger.info(f"【{self.cookie_id}】订单 {order_id} 已发送求花")
-                        except SellerApiError as exc:
-                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 求花失败: {exc}")
                     self._auto_flowered_orders.add(order_id)
+                    if 'REQUIRE_FLOWER' in actions:
+                        pending_actions.append(('flower', order_id))
+
+            total_actions = len(pending_actions)
+            for idx, (kind, order_id) in enumerate(pending_actions):
+                # 每个动作之前（不是第一个）随机错开
+                if idx > 0 and _stagger_max > 0:
+                    delay = random.uniform(_stagger_min, _stagger_max)
+                    logger.info(
+                        f"【{self.cookie_id}】买家互动错峰：等待 {delay:.1f} 秒后处理下一个动作"
+                        f"（{idx + 1}/{total_actions}）"
+                    )
+                    await self._interruptible_sleep(delay)
+
+                if kind == 'rate':
+                    try:
+                        result = await api.create_rate([order_id], feedback=rate_content, rate=1)
+                        if result.get('success'):
+                            rated += 1
+                            logger.info(f"【{self.cookie_id}】订单 {order_id} 已自动评价，文案: {rate_content!r}")
+                        else:
+                            logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价未成功，返回: {result}")
+                    except SellerApiError as exc:
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 评价失败: {exc}")
+                elif kind == 'flower':
+                    try:
+                        await api.require_flower(order_id)
+                        flowered += 1
+                        logger.info(f"【{self.cookie_id}】订单 {order_id} 已发送求花")
+                    except SellerApiError as exc:
+                        logger.warning(f"【{self.cookie_id}】订单 {order_id} 求花失败: {exc}")
+
+                # 若动作导致风控冷却，后续动作中止，交由下一轮处理
+                from utils import risk_control
+                guard = risk_control.registry.get(self.cookie_id)
+                if guard.is_blocked:
+                    remaining = total_actions - (idx + 1)
+                    if remaining > 0:
+                        logger.warning(
+                            f"【{self.cookie_id}】买家互动命中风控冷却，中止本轮剩余 {remaining} 个动作"
+                        )
+                    break
 
             if api.cookies_str and api.cookies_str != self.cookies_str:
                 self.cookies_str = api.cookies_str
@@ -10093,6 +10224,97 @@ class XianyuLive:
                 )
             logger.error(f"处理聊天消息回复时发生错误: {self._safe_str(e)}")
 
+    async def _try_handle_sync_frame_auto_delivery(self, websocket, message: dict) -> bool:
+        """处理闲鱼"增量更新帧"格式的付款通知，触发自动发货。
+
+        新版闲鱼付款通知可能不在标准聊天帧(message['1']['10'])里，而是：
+          - message['1'] 是形如 'xxxx.PNM' 的字符串（不是 dict）
+          - 触发文案在 message['4']['reminderContent'] / ['detailNotice']
+          - message['4'] 里还有 senderUserId / reminderUrl(itemId=&sid=)
+        这种帧会被 is_chat_message 判为非聊天消息直接丢弃，导致自动发货漏发。
+        本方法在丢弃前尝试识别并处理。
+
+        Returns:
+            bool: True 表示已作为付款触发处理（调用方应 return）；False 表示不是付款触发帧。
+        """
+        if not isinstance(message, dict):
+            return False
+        payload = message.get('4')
+        if not isinstance(payload, dict):
+            return False
+
+        # 提取触发文案（兼容 reminderContent / detailNotice）
+        trigger_text = ''
+        for key in ('reminderContent', 'detailNotice'):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                trigger_text = value.strip()
+                break
+        if not trigger_text or not self._is_auto_delivery_trigger(trigger_text):
+            return False
+
+        # 提取买家/商品/会话信息
+        send_user_id = str(payload.get('senderUserId') or '').strip()
+        send_user_name = payload.get('senderNick') or payload.get('reminderTitle') or '未知用户'
+
+        reminder_url = payload.get('reminderUrl') or ''
+        item_id = ''
+        chat_id = ''
+        if isinstance(reminder_url, str) and reminder_url:
+            match_item = re.search(r'[?&]itemId=([^&]+)', reminder_url)
+            if match_item:
+                item_id = match_item.group(1)
+            match_sid = re.search(r'[?&]sid=([^&]+)', reminder_url)
+            if match_sid:
+                chat_id = match_sid.group(1)
+
+        # 会话ID兜底：message['2'] 形如 '69305749933@goofish'
+        if not chat_id:
+            chat_id_raw = message.get('2', '')
+            chat_id = str(chat_id_raw).split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+
+        # 商品ID兜底：从 message['3'] 的 orderId 反查订单
+        from app.db_manager import db_manager
+
+        msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+        # 订单ID：先尝试直接从消息体提取
+        order_id = self._extract_order_id(message)
+        # 本帧通常没有 orderId，用 (商品, 买家) 反查最近的订单
+        if not order_id and item_id and send_user_id:
+            try:
+                recent_order = db_manager.get_recent_order_by_item_and_buyer(item_id, send_user_id)
+                if recent_order:
+                    order_id = str(recent_order.get('order_id') or '')
+                    logger.info(
+                        f'[{msg_time}] 【{self.cookie_id}】同步更新帧按(商品,买家)反查到订单ID: {order_id}'
+                    )
+            except Exception as e:
+                logger.error(f'[{msg_time}] 【{self.cookie_id}】同步更新帧反查订单ID失败: {self._safe_str(e)}')
+
+        if not order_id:
+            logger.warning(
+                f'[{msg_time}] 【{self.cookie_id}】同步更新帧检测到付款触发「{trigger_text}」，'
+                f'但未能确定订单ID（item_id={item_id or "空"}, buyer={send_user_id or "空"}），跳过自动发货'
+            )
+            return False
+
+        logger.info(
+            f'[{msg_time}] 【{self.cookie_id}】✅ 同步更新帧检测到自动发货触发消息「{trigger_text}」，'
+            f'订单ID={order_id}，进入订单校验'
+        )
+
+        # 构造一个可被 _extract_order_id 复用的 message 副本：
+        # 将 order_id 注入 message['3']（_extract_order_id 方法2.5 读取 message['3'].orderId）
+        sync_message = dict(message)
+        sync_message['3'] = {'orderId': order_id}
+
+        await self._handle_auto_delivery(
+            websocket, sync_message, send_user_name, send_user_id,
+            item_id, chat_id, msg_time
+        )
+        return True
+
     async def handle_message(self, message_data, websocket):
         """处理所有类型的消息"""
         try:
@@ -10337,6 +10559,17 @@ class XianyuLive:
 
             # 判断是否为聊天消息
             if not self.is_chat_message(message):
+                # 【兜底】闲鱼新版"增量更新帧"：付款通知不再以标准聊天消息帧(message['1']['10'])
+                # 下发，而是把触发文案放在 message['4']（reminderContent/detailNotice），
+                # 且 message['1'] 只是一个 .PNM 字符串。此时 is_chat_message 判为 False 会
+                # 直接 return，导致自动发货永远不触发（漏发）。这里在早退之前先尝试从
+                # message['4'] 提取付款触发文案并走自动发货流程。
+                try:
+                    handled = await self._try_handle_sync_frame_auto_delivery(websocket, message)
+                    if handled:
+                        return
+                except Exception as e:
+                    logger.error(f"【{self.cookie_id}】处理同步更新帧自动发货时异常: {self._safe_str(e)}")
                 logger.warning("非聊天消息")
                 return
 

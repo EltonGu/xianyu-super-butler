@@ -653,6 +653,10 @@ export const updateItemDetail = async (cookieId: string, itemId: string, itemDet
     return put(`/items/${cookieId}/${itemId}`, { item_detail: itemDetail });
 }
 
+export const refreshItemDetail = async (cookieId: string, itemId: string): Promise<any> => {
+    return post(`/items/${cookieId}/${itemId}/refresh-detail`, {});
+}
+
 export const updateItemMultiSpec = async (cookieId: string, itemId: string, enabled: boolean): Promise<any> => {
     return put(`/items/${cookieId}/${itemId}/multi-spec`, { is_multi_spec: enabled });
 }
@@ -1032,7 +1036,7 @@ export const updateAccountAISettings = async (cookieId: string, settings: Partia
     ai_enabled: settings.ai_enabled ?? false,
     model_name: settings.model_name ?? 'qwen-plus',
     api_key: settings.api_key ?? '',
-    base_url: settings.base_url ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    base_url: settings.base_url ?? '',
     max_discount_percent: settings.max_discount_percent ?? 10,
     max_discount_amount: settings.max_discount_amount ?? 100,
     max_bargain_rounds: settings.max_bargain_rounds ?? 3,

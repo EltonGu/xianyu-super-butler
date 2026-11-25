@@ -1399,6 +1399,28 @@ def _is_account_connection_alive(instance) -> bool:
     return not closed
 
 
+def _get_instance_ws_state(cookie_id: str) -> str:
+    """给手动发货失败打诊断用的可读连接状态（不抛异常）。"""
+    try:
+        from XianyuAutoAsync import XianyuLive
+        instance = XianyuLive.get_instance(cookie_id)
+        if instance is None:
+            return "诊断: instance=None（实例未注册）"
+        state = getattr(instance, 'connection_state', None)
+        state_value = getattr(state, 'value', state)
+        ws = getattr(instance, 'ws', None)
+        if ws is None:
+            return f"诊断: connection_state={state_value!r}, ws=None"
+        closed = getattr(ws, 'closed', 'N/A')
+        alive = _is_account_connection_alive(instance)
+        return (
+            f"诊断: connection_state={state_value!r}, ws_type={type(ws).__name__}, "
+            f"ws.closed={closed!r}, alive={alive}"
+        )
+    except Exception as e:  # 诊断绝不能影响主流程
+        return f"诊断失败: {e}"
+
+
 async def _run_on_account_loop(cookie_id: str, operation):
     manager = cookie_manager.manager
     if manager is None or not manager.loop.is_running():
@@ -2338,7 +2360,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                                 log_with_user('warning', f"账号实例不存在: {account_id}，尝试从数据库获取通知配置", current_user)
                                 try:
                                     # 尝试从数据库获取通知配置
-                                    notifications = db_manager.get_account_notifications(account_id)
+                                    notifications = db_manager.get_account_notifications(account_id, event_type='captcha_manual')
                                     if notifications:
                                         log_with_user('info', f"找到 {len(notifications)} 个通知配置，但需要账号实例才能发送", current_user)
                                         log_with_user('warning', f"账号实例不存在，无法发送通知: {account_id}。请确保账号已登录并运行中。", current_user)
@@ -2400,7 +2422,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                                 log_with_user('warning', f"账号实例不存在: {account_id}，尝试从数据库获取通知配置", current_user)
                                 try:
                                     # 尝试从数据库获取通知配置
-                                    notifications = db_manager.get_account_notifications(account_id)
+                                    notifications = db_manager.get_account_notifications(account_id, event_type='captcha_manual')
                                     if notifications:
                                         log_with_user('info', f"找到 {len(notifications)} 个通知配置，但需要账号实例才能发送", current_user)
                                         log_with_user('warning', f"账号实例不存在，无法发送通知: {account_id}。请确保账号已登录并运行中。", current_user)
@@ -6361,6 +6383,81 @@ def update_item_detail(
         raise HTTPException(status_code=500, detail=f"更新商品详情失败: {str(e)}")
 
 
+@app.post("/items/{cookie_id}/{item_id}/refresh-detail")
+async def refresh_item_detail(
+    cookie_id: str,
+    item_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user)
+):
+    """主动刷新某件商品的详情：从闲鱼抓取最新详情并强制覆盖本地 item_detail。
+
+    与「同步商品」不同——同步只在本地没有详情时才拉取、且不覆盖已有详情。
+    本接口专供用户在需要时手动重抓，会覆盖本地已有的 item_detail（含人工编辑内容），
+    但不会影响卡密绑定或自动发货（二者只用 item_id 关联，不读 item_detail）。
+    """
+    try:
+        user_id = current_user['user_id']
+        from app.db_manager import db_manager
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cookie_id not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该Cookie")
+
+        cookie_info = db_manager.get_cookie_by_id(cookie_id)
+        if not cookie_info:
+            raise HTTPException(status_code=404, detail="未找到指定的账号信息")
+
+        cookies_str = cookie_info.get('cookies_str', '')
+        if not cookies_str:
+            raise HTTPException(status_code=400, detail="账号cookie信息为空")
+
+        # 商品必须已存在（已同步过）才允许刷新详情
+        existing_item = db_manager.get_item_info(cookie_id, item_id)
+        if not existing_item:
+            raise HTTPException(status_code=404, detail="商品不存在，请先同步商品")
+
+        # 临时创建实例拉取详情（与「同步商品」端点相同的构造方式）
+        from XianyuAutoAsync import XianyuLive
+        xianyu_instance = XianyuLive(
+            cookies_str=cookies_str,
+            cookie_id=cookie_id,
+            user_id=user_id
+        )
+        try:
+            logger.info(f"开始刷新商品详情: {cookie_id}/{item_id}")
+            # 清掉该商品的详情缓存，确保拿到最新内容而不是 24h 缓存
+            try:
+                cache = getattr(xianyu_instance, '_item_detail_cache', None)
+                if cache is not None and item_id in cache:
+                    cache.pop(item_id, None)
+            except Exception:
+                pass
+            detail_text = await xianyu_instance.fetch_item_detail_from_api(item_id)
+        finally:
+            try:
+                await xianyu_instance.close_session()
+            except Exception:
+                pass
+
+        if not detail_text:
+            raise HTTPException(status_code=502, detail="未能从闲鱼获取到商品详情，请确认商品仍在售且链接可访问")
+
+        # 强制覆盖（update_item_detail 无条件 SET item_detail）
+        success = db_manager.update_item_detail(cookie_id, item_id, detail_text)
+        if not success:
+            raise HTTPException(status_code=500, detail="详情已获取但写入本地失败")
+
+        logger.info(f"✅ 商品详情刷新成功: {cookie_id}/{item_id}, 长度: {len(detail_text)}")
+        return {
+            "message": "商品详情已刷新",
+            "item_detail": detail_text,
+            "length": len(detail_text),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"刷新商品详情失败: {str(e)}")
+
+
 @app.delete("/items/{cookie_id}/{item_id}")
 def delete_item_info(
     cookie_id: str,
@@ -6397,7 +6494,7 @@ class AIReplySettings(BaseModel):
     ai_enabled: bool
     model_name: str = "qwen-plus"
     api_key: str = ""
-    base_url: str = "https://ai.corleom.com/v1"
+    base_url: str = ""
     user_agent: str = ""
     max_discount_percent: int = 10
     max_discount_amount: int = 100
@@ -8904,11 +9001,18 @@ async def manual_ship_orders(
         results = []
 
         # 遍历每个订单
+        log_with_user(
+            'info',
+            f"手动发货入参: order_ids={order_ids!r}, user_id={user_id}, "
+            f"可用账号={list(user_cookies.keys())}",
+            current_user,
+        )
         for order_id in order_ids:
             try:
                 # 获取订单信息
                 order = db_manager.get_order_by_id(order_id)
                 if not order:
+                    log_with_user('warning', f"手动发货跳过: 订单 {order_id!r} 在本地库不存在", current_user)
                     results.append({
                         'order_id': order_id,
                         'success': False,
@@ -8920,6 +9024,12 @@ async def manual_ship_orders(
                 # 验证订单属于当前用户
                 cookie_id = order.get('cookie_id')
                 if cookie_id not in user_cookies:
+                    log_with_user(
+                        'warning',
+                        f"手动发货未执行: 订单 {order_id} 归属账号 {cookie_id!r} "
+                        f"不在当前用户 {user_id} 的账号列表 {list(user_cookies.keys())} 中",
+                        current_user,
+                    )
                     results.append({
                         'order_id': order_id,
                         'success': False,
@@ -9018,6 +9128,12 @@ async def manual_ship_orders(
                     # 必须有运行中的实例（需要WebSocket发送消息）
                     live_instance = XianyuLive.get_instance(cookie_id)
                     if not live_instance:
+                        _ws_state = _get_instance_ws_state(cookie_id)
+                        log_with_user(
+                            'warning',
+                            f"手动发货跳过: 账号 {cookie_id} 无运行实例（实例未注册）。{_ws_state}",
+                            current_user,
+                        )
                         results.append({
                             'order_id': order_id,
                             'success': False,
@@ -9026,14 +9142,23 @@ async def manual_ship_orders(
                         failed_count += 1
                         continue
 
-                    if not live_instance.ws or live_instance.ws.closed:
-                        results.append({
-                            'order_id': order_id,
-                            'success': False,
-                            'message': '该账号WebSocket连接已断开，无法发送消息。请等待重连后重试。'
-                        })
-                        failed_count += 1
-                        continue
+                    if not _is_account_connection_alive(live_instance):
+                        _ws_state = _get_instance_ws_state(cookie_id)
+                        log_with_user(
+                            'warning',
+                            f"手动发货跳过: 账号 {cookie_id} 连接不可用。{_ws_state}",
+                            current_user,
+                        )
+                        # 给一次极短的自动重连宽限（多数是心跳/重连瞬间，1~2 秒即恢复）
+                        await asyncio.sleep(1.5)
+                        if not _is_account_connection_alive(live_instance):
+                            results.append({
+                                'order_id': order_id,
+                                'success': False,
+                                'message': '该账号WebSocket连接已断开，无法发送消息。请等待重连后重试。'
+                            })
+                            failed_count += 1
+                            continue
 
                     # 查找与买家的chat_id（优先从订单记录获取，回退到AI对话记录）
                     chat_id = order.get('chat_id') or ''

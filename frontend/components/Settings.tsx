@@ -640,7 +640,7 @@ const Settings: React.FC = () => {
               <span className="field-label">API 地址</span>
               <input
                 type="text"
-                value={settings.ai_api_url || 'https://dashscope.aliyuncs.com/compatible-mode/v1'}
+                value={settings.ai_api_url || ''}
                 onChange={(event) => setSettings({ ...settings, ai_api_url: event.target.value })}
                 className="ios-input w-full rounded-md px-3 py-2.5 text-sm"
                 placeholder="https://api.openai.com/v1"

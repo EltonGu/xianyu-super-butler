@@ -21,7 +21,7 @@ services:
     container_name: xianyu-super-butler
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "8061:8061"
     volumes:
       - ./data:/app/data:rw
       - ./logs:/app/logs:rw
@@ -40,7 +40,7 @@ services:
       AUTO_DELIVERY_ENABLED: "true"
       AI_REPLY_ENABLED: "false"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8061/health"]
       interval: 30s
       timeout: 10s
       retries: 5
