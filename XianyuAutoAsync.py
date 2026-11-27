@@ -849,8 +849,17 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】清理日志文件时出错: {self._safe_str(e)}")
             return 0
 
-    def __init__(self, cookies_str=None, cookie_id: str = "default", user_id: int = None):
-        """初始化闲鱼直播类"""
+    def __init__(self, cookies_str=None, cookie_id: str = "default", user_id: int = None,
+                 register: bool = True):
+        """初始化闲鱼直播类
+
+        Args:
+            register: 是否把本实例注册到类级 XianyuLive._instances 全局字典。
+                默认 True（长生命周期主实例需要注册供 API 使用）。所有临时实例
+                （刷新详情/同步商品/刷新cookie等，用完即弃）必须传 False，否则会
+                把全局字典里的真主实例覆盖成 disconnected/ws=None 的空壳，导致
+                手动发货等 API 误判"连接已断开"。
+        """
         logger.info(f"【{cookie_id}】开始初始化XianyuLive...")
 
         if not cookies_str:
@@ -1009,7 +1018,11 @@ class XianyuLive:
         self._init_order_status_handler()
 
         # 注册实例到类级别字典（用于API调用）
-        self._register_instance()
+        # 临时实例（register=False）不注册，避免覆盖真正长跑的主实例
+        if register:
+            self._register_instance()
+        else:
+            logger.info(f"【{self.cookie_id}】临时实例不注册到全局字典（register=False）")
 
     def _init_order_status_handler(self):
         """初始化订单状态处理器"""
@@ -10315,6 +10328,97 @@ class XianyuLive:
         )
         return True
 
+    async def _handle_buyer_shipment_reminder(self, websocket, message: dict,
+                                              buyer_id: str, msg_time: str) -> bool:
+        """处理「等待卖家发货」red-reminder 帧触发的自动发货。
+
+        该帧形如::
+
+            {'1': '<buyer>@goofish', '2': 1,
+             '3': {'redReminder': '等待卖家发货', 'redReminderStyle': '1'},
+             '4': <时间戳整数>}
+
+        特点：不带 orderId、message['4'] 不是 dict（时间戳），message['1'] 是买家串，
+        商品ID从 message 里提取会拿到买家ID（错的）。因此这里用买家ID反查卖家端
+        该买家的待发货订单，拿到权威 order_id / item_id 后再交给 _handle_auto_delivery。
+
+        为了不误发：只取该买家"最新一单"且状态为待发货(pending_ship)的订单；
+        若查不到则不处理（返回 False，交给后续兜底逻辑）。
+
+        Returns:
+            bool: True 表示已进入自动发货流程（调用方应 return）。
+        """
+        if not buyer_id or buyer_id in ('unknown_user', 'unknown'):
+            return False
+
+        from app.db_manager import db_manager
+        from utils.xianyu_seller_api import XianyuSellerAPI
+        from utils.xianyu_seller_api import parse_sold_order
+
+        # 1) 先看本地库：该买家最近是否有待发货订单（支付后 sync 可能已落库）
+        order_id = ''
+        item_id = ''
+        try:
+            seller_api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
+            resp = await seller_api.get_sold_orders(page_number=1, rows_per_page=20, query_code='ALL')
+            items = resp.get('items') or []
+            best = None
+            for it in items:
+                parsed = parse_sold_order(it)
+                if str(parsed.get('buyer_id')) != str(buyer_id):
+                    continue
+                # 只看待发货（支付成功、等待卖家发货）
+                from utils.order_status_rules import normalize_order_status
+                st = normalize_order_status('', parsed.get('status_text'))
+                if st != 'pending_ship':
+                    continue
+                if not best or str(parsed.get('created_at') or '') > str(best.get('created_at') or ''):
+                    best = parsed
+            if best:
+                order_id = str(best.get('order_id') or '')
+                item_id = str(best.get('item_id') or '')
+                logger.info(
+                    f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒按买家 {buyer_id} 反查到待发货订单: '
+                    f'order_id={order_id}, item_id={item_id}'
+                )
+        except Exception as e:
+            logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒反查订单失败: {self._safe_str(e)}')
+
+        # 2) 卖家端没查到，再退回本地库最近订单（可能已由订单同步落库）
+        if not order_id:
+            try:
+                recent = db_manager.get_recent_order_by_buyer(self.cookie_id, buyer_id)
+                if recent:
+                    order_id = str(recent.get('order_id') or '')
+                    item_id = str(recent.get('item_id') or '')
+                    logger.info(
+                        f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒退回本地库按买家 {buyer_id} '
+                        f'反查到订单: order_id={order_id}, item_id={item_id}'
+                    )
+            except Exception as e:
+                logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒查本地库失败: {self._safe_str(e)}')
+
+        if not order_id or not item_id:
+            logger.warning(
+                f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒(buyer={buyer_id})未能确定待发货订单，'
+                f'跳过自动发货（本次反查无结果，订单可能尚未同步到卖家端）'
+            )
+            return False
+
+        # 3) 构造可复用 _extract_order_id 的消息副本，进入统一自动发货流程
+        chat_id_raw = message.get('2', '')
+        chat_id = str(chat_id_raw).split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+        sync_message = dict(message)
+        sync_message['3'] = {'orderId': order_id}
+        logger.info(
+            f'[{msg_time}] 【{self.cookie_id}】✅ "等待卖家发货"提醒触发自动发货，订单ID={order_id}，进入订单校验'
+        )
+        await self._handle_auto_delivery(
+            websocket, sync_message, '未知用户',
+            buyer_id, item_id, chat_id, msg_time,
+        )
+        return True
+
     async def handle_message(self, message_data, websocket):
         """处理所有类型的消息"""
         try:
@@ -10553,6 +10657,18 @@ class XianyuLive:
                 elif red_reminder == '等待卖家发货':
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
                     logger.info(f'[{msg_time}] 【系统】交易成功 {user_url} 等待卖家发货')
+                    # 付款成功后的「等待卖家发货」提醒帧（message['1']='<buyer>@goofish'，
+                    # message['3'].redReminder='等待卖家发货'，message['4']=时间戳整数）通常
+                    # 不携带 orderId，也不走标准聊天帧，导致 _try_handle_sync_frame_auto_delivery
+                    # 无法识别（它读 message['4'] 且要求是 dict）→ 自动发货漏触发。
+                    # 这里用买家ID反查卖家端该买家的待发货订单，拿到权威 order_id/item_id 后
+                    # 直接进入自动发货流程。
+                    try:
+                        handled = await self._handle_buyer_shipment_reminder(websocket, message, user_id, msg_time)
+                        if handled:
+                            return
+                    except Exception as e:
+                        logger.error(f'[{msg_time}] 【{self.cookie_id}】处理"等待卖家发货"提醒自动发货异常: {self._safe_str(e)}')
                     # return
             except:
                 pass

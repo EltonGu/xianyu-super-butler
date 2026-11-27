@@ -7535,6 +7535,60 @@ class DBManager:
                 logger.error(f"获取订单信息失败: item_id={item_id}, buyer_id={buyer_id} - {e}")
                 return None
 
+    def get_recent_order_by_buyer(self, cookie_id: str, buyer_id: str, order_status: str = 'pending_ship'):
+        """按买家ID获取该账号下最近的订单（默认只看待发货）。
+
+        用于「等待卖家发货」red-reminder 帧（不带 orderId）反查订单：优先返回
+        order_status 匹配的最近一单；若没有匹配状态的，再返回该买家最近任意一单
+        （让上层自己判断状态）。这样既保证能定位到订单，又不放宽发货前置校验。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT order_id, item_id, buyer_id, spec_name, spec_value,
+                       quantity, amount, order_status, cookie_id, is_bargain, created_at, updated_at
+                FROM orders
+                WHERE cookie_id = ? AND buyer_id = ? AND order_status = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                ''', (cookie_id, buyer_id, order_status))
+
+                row = cursor.fetchone()
+                if row is None:
+                    # 退一步：该买家最近任意一单
+                    cursor.execute('''
+                    SELECT order_id, item_id, buyer_id, spec_name, spec_value,
+                           quantity, amount, order_status, cookie_id, is_bargain, created_at, updated_at
+                    FROM orders
+                    WHERE cookie_id = ? AND buyer_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    ''', (cookie_id, buyer_id))
+                    row = cursor.fetchone()
+
+                if row:
+                    return {
+                        'id': row[0],
+                        'order_id': row[0],
+                        'item_id': row[1],
+                        'buyer_id': row[2],
+                        'spec_name': row[3],
+                        'spec_value': row[4],
+                        'quantity': row[5],
+                        'amount': row[6],
+                        'order_status': row[7],
+                        'cookie_id': row[8],
+                        'is_bargain': bool(row[9]) if row[9] is not None else False,
+                        'created_at': row[10],
+                        'updated_at': row[11]
+                    }
+                return None
+
+            except Exception as e:
+                logger.error(f"按买家获取订单失败: cookie_id={cookie_id}, buyer_id={buyer_id} - {e}")
+                return None
+
     def get_orders_by_cookie(self, cookie_id: str, limit: int = 100):
         """根据Cookie ID获取订单列表"""
         with self.lock:

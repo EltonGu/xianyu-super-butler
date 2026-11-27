@@ -1380,6 +1380,33 @@ class _AccountRequestDedup:
 account_request_dedup = _AccountRequestDedup()
 
 
+def _get_authoritative_instance(cookie_id: str):
+    """获取该账号真正在运行的主实例（权威来源）。
+
+    优先 cookie_manager.manager.instances（与 /chat/accounts、_run_on_account_loop
+    一致，是长生命周期的主 bot 实例）；只有当 manager 不可用时才回退到
+    XianyuLive.get_instance（类级 _instances）。
+
+    背景：任何 `XianyuLive(...)` 构造都会在 __init__ 里把类级 _instances[cid]
+    覆盖成新对象（默认 connection_state=disconnected、ws=None）。若某些临时实例
+    （刷新详情/同步商品/刷新cookie等）构造后没有恢复，_instances 就会变空壳，
+    导致手动发货误判"连接已断开"。故这里统一取 manager.instances。
+    """
+    try:
+        manager = cookie_manager.manager
+        if manager is not None:
+            instance = manager.instances.get(cookie_id)
+            if instance is not None:
+                return instance
+    except Exception:
+        pass
+    try:
+        from XianyuAutoAsync import XianyuLive
+        return XianyuLive.get_instance(cookie_id)
+    except Exception:
+        return None
+
+
 def _is_account_connection_alive(instance) -> bool:
     """判断账号的 WebSocket 是否真的可用。
 
@@ -1402,8 +1429,10 @@ def _is_account_connection_alive(instance) -> bool:
 def _get_instance_ws_state(cookie_id: str) -> str:
     """给手动发货失败打诊断用的可读连接状态（不抛异常）。"""
     try:
-        from XianyuAutoAsync import XianyuLive
-        instance = XianyuLive.get_instance(cookie_id)
+        # 权威来源：cookie_manager 里真正长跑的主实例。
+        # XianyuLive.get_instance 走类级 _instances，可能被临时实例覆盖成空壳，
+        # 与 /chat/accounts 显示的状态不一致，故这里对齐权威源。
+        instance = _get_authoritative_instance(cookie_id)
         if instance is None:
             return "诊断: instance=None（实例未注册）"
         state = getattr(instance, 'connection_state', None)
@@ -2069,6 +2098,7 @@ async def _fetch_and_store_account_profile(
         cookies_str=cookies_str,
         cookie_id=cookie_id,
         user_id=user_id,
+        register=False,  # 临时实例，不覆盖全局主实例注册表
     )
     result = await instance.fetch_account_profile()
     if not result.get('success'):
@@ -2523,7 +2553,8 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                     temp_xianyu = XianyuLive(
                         cookies_str=cookies_str,
                         cookie_id=account_id,
-                        user_id=user_id
+                        user_id=user_id,
+                        register=False,  # 临时实例，不覆盖全局主实例注册表
                     )
                     
                     # 重置扫码登录Cookie刷新标志，确保账号密码登录后能立即刷新
@@ -3180,6 +3211,7 @@ async def _enhance_qr_login_cookies(
             cookies_str=cookies,
             cookie_id=account_id,
             user_id=user_id,
+            register=False,  # 临时实例，不覆盖全局主实例注册表
         )
         refresh_success = await temp_instance.refresh_cookies_from_qr_login(
             qr_cookies_str=cookies,
@@ -3281,7 +3313,8 @@ async def refresh_cookies_from_qr_login(
         temp_instance = XianyuLive(
             cookies_str=qr_cookies,
             cookie_id=cookie_id,
-            user_id=current_user['user_id']
+            user_id=current_user['user_id'],
+            register=False,  # 临时实例，不覆盖全局主实例注册表
         )
 
         # 执行cookie刷新
@@ -6420,7 +6453,8 @@ async def refresh_item_detail(
         xianyu_instance = XianyuLive(
             cookies_str=cookies_str,
             cookie_id=cookie_id,
-            user_id=user_id
+            user_id=user_id,
+            register=False,  # 临时实例，不覆盖全局主实例注册表
         )
         try:
             logger.info(f"开始刷新商品详情: {cookie_id}/{item_id}")
@@ -6850,7 +6884,8 @@ async def get_all_items_from_account(request: dict, current_user: Dict[str, Any]
         xianyu_instance = XianyuLive(
             cookies_str=cookies_str,
             cookie_id=cookie_id,
-            user_id=current_user['user_id']
+            user_id=current_user['user_id'],
+            register=False,  # 临时实例，不覆盖全局主实例注册表
         )
 
         try:
@@ -6965,7 +7000,8 @@ async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depend
         xianyu_instance = XianyuLive(
             cookies_str=cookies_str,
             cookie_id=cookie_id,
-            user_id=current_user['user_id']
+            user_id=current_user['user_id'],
+            register=False,  # 临时实例，不覆盖全局主实例注册表
         )
 
         try:
@@ -9126,7 +9162,9 @@ async def manual_ship_orders(
                         continue
 
                     # 必须有运行中的实例（需要WebSocket发送消息）
-                    live_instance = XianyuLive.get_instance(cookie_id)
+                    # 用权威源（manager.instances），避免类级 _instances 被临时
+                    # 实例覆盖成空壳导致误判"连接已断开"。
+                    live_instance = _get_authoritative_instance(cookie_id)
                     if not live_instance:
                         _ws_state = _get_instance_ws_state(cookie_id)
                         log_with_user(
