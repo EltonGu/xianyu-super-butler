@@ -10354,68 +10354,123 @@ class XianyuLive:
         from app.db_manager import db_manager
         from utils.xianyu_seller_api import XianyuSellerAPI
         from utils.xianyu_seller_api import parse_sold_order
+        from utils.order_status_rules import normalize_order_status
 
-        # 1) 先看本地库：该买家最近是否有待发货订单（支付后 sync 可能已落库）
+        # === 关键：该帧 message['1'] = '<peer>@goofish' 里的是会话扇出ID(sid/chat_id)，
+        # 不是买家真实 userId。若直接拿它当 buyer_id 去比对卖家端订单
+        # (parse_sold_order 返回的是 buyerInfoVO.buyerId)，会永远匹配不上 → 反查失败。
+        # 因此先归一化出 sid 与真实买家ID：
+        #   - sid(message['1']) 常用于按 chat_id 精确定位本地订单
+        #   - 真实 buyer_id 需要从本地订单(chat_id=sid)反解，或从 message 里直接取 senderUserId
+        sid = None
+        message_1 = message.get('1')
+        if isinstance(message_1, str) and '@' in message_1:
+            sid = message_1.split('@')[0]
+        elif isinstance(message_1, dict) and isinstance(message_1.get('10'), dict):
+            sid = str(message_1['10'].get('senderUserId') or '') or None
+
+        # 传进来的 buyer_id 可能本身就是 sid（handle_message 从 message['1'] 取），
+        # 也可能已是真实 buyer_id；两者都记下来分别尝试。
+        candidate_ids = []
+        for _cid in (buyer_id, sid):
+            if _cid and _cid not in ('unknown_user', 'unknown') and str(_cid) not in candidate_ids:
+                candidate_ids.append(str(_cid))
+
         order_id = ''
         item_id = ''
+        buyer_id_resolved = ''
+
+        # 1) 卖家端反查：遍历该账号所有近期订单，只要订单的 buyer_id 命中候选ID 或
+        #    与 sid 对应的就是目标单。parse_sold_order 不含 sid，故以 buyer_id 命中为准。
+        #    若候选ID都不匹配（典型：候选只是 sid），则退回本地库按 chat_id=sid 定位，
+        #    从本地订单拿到真实 buyer_id，再用真实 buyer_id 匹配卖家端订单。
         try:
             seller_api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
-            resp = await seller_api.get_sold_orders(page_number=1, rows_per_page=20, query_code='ALL')
+            resp = await seller_api.get_sold_orders(page_number=1, rows_per_page=50, query_code='ALL')
             items = resp.get('items') or []
+            parsed_orders = [parse_sold_order(it) for it in items]
+
+            # 1a) 直接按候选ID(hypothesis buyer)匹配
             best = None
-            for it in items:
-                parsed = parse_sold_order(it)
-                if str(parsed.get('buyer_id')) != str(buyer_id):
+            for parsed in parsed_orders:
+                if str(parsed.get('buyer_id') or '') not in candidate_ids:
                     continue
-                # 只看待发货（支付成功、等待卖家发货）
-                from utils.order_status_rules import normalize_order_status
-                st = normalize_order_status('', parsed.get('status_text'))
-                if st != 'pending_ship':
+                if normalize_order_status('', parsed.get('status_text')) != 'pending_ship':
                     continue
                 if not best or str(parsed.get('created_at') or '') > str(best.get('created_at') or ''):
                     best = parsed
+
+            # 1b) 仍未命中：用 sid 从本地库反解真实 buyer_id，再匹配卖家端订单
+            if not best and sid:
+                try:
+                    local = db_manager.get_recent_order_by_chat_id(self.cookie_id, sid)
+                    if local and local.get('buyer_id'):
+                        real_buyer = str(local.get('buyer_id'))
+                        buyer_id_resolved = real_buyer
+                        for parsed in parsed_orders:
+                            if str(parsed.get('buyer_id') or '') != real_buyer:
+                                continue
+                            if normalize_order_status('', parsed.get('status_text')) != 'pending_ship':
+                                continue
+                            if not best or str(parsed.get('created_at') or '') > str(best.get('created_at') or ''):
+                                best = parsed
+                except Exception as e:
+                    logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒按chat_id反解买家失败: {self._safe_str(e)}')
+
             if best:
                 order_id = str(best.get('order_id') or '')
                 item_id = str(best.get('item_id') or '')
+                buyer_id_resolved = str(best.get('buyer_id') or buyer_id_resolved or '')
                 logger.info(
-                    f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒按买家 {buyer_id} 反查到待发货订单: '
-                    f'order_id={order_id}, item_id={item_id}'
+                    f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒反查到待发货订单: '
+                    f'order_id={order_id}, item_id={item_id}, buyer_id={buyer_id_resolved}'
                 )
         except Exception as e:
             logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒反查订单失败: {self._safe_str(e)}')
 
-        # 2) 卖家端没查到，再退回本地库最近订单（可能已由订单同步落库）
+        # 2) 卖家端没查到，退回本地库：优先按 chat_id=sid 精确定位（最可靠），
+        #    再按候选买家ID兜底。
         if not order_id:
             try:
-                recent = db_manager.get_recent_order_by_buyer(self.cookie_id, buyer_id)
+                recent = None
+                if sid:
+                    recent = db_manager.get_recent_order_by_chat_id(self.cookie_id, sid)
+                if not recent:
+                    for _cid in candidate_ids:
+                        recent = db_manager.get_recent_order_by_buyer(self.cookie_id, _cid)
+                        if recent:
+                            break
                 if recent:
                     order_id = str(recent.get('order_id') or '')
                     item_id = str(recent.get('item_id') or '')
+                    buyer_id_resolved = str(recent.get('buyer_id') or buyer_id_resolved or '')
                     logger.info(
-                        f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒退回本地库按买家 {buyer_id} '
-                        f'反查到订单: order_id={order_id}, item_id={item_id}'
+                        f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒退回本地库反查到订单: '
+                        f'order_id={order_id}, item_id={item_id}, buyer_id={buyer_id_resolved}'
                     )
             except Exception as e:
                 logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒查本地库失败: {self._safe_str(e)}')
 
         if not order_id or not item_id:
             logger.warning(
-                f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒(buyer={buyer_id})未能确定待发货订单，'
-                f'跳过自动发货（本次反查无结果，订单可能尚未同步到卖家端）'
+                f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒(sid={sid}, buyer候选={candidate_ids})'
+                f'未能确定待发货订单，跳过自动发货（本次反查无结果，订单可能尚未同步到卖家端）'
             )
             return False
 
         # 3) 构造可复用 _extract_order_id 的消息副本，进入统一自动发货流程
-        chat_id_raw = message.get('2', '')
-        chat_id = str(chat_id_raw).split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+        #    chat_id 优先取 sid（会话ID），而非 message['2']（该帧里是 1）。
+        chat_id = sid or ''
         sync_message = dict(message)
         sync_message['3'] = {'orderId': order_id}
+        _buyer_for_delivery = buyer_id_resolved or (candidate_ids[0] if candidate_ids else '')
         logger.info(
-            f'[{msg_time}] 【{self.cookie_id}】✅ "等待卖家发货"提醒触发自动发货，订单ID={order_id}，进入订单校验'
+            f'[{msg_time}] 【{self.cookie_id}】✅ "等待卖家发货"提醒触发自动发货，订单ID={order_id}，'
+            f'买家={_buyer_for_delivery}，进入订单校验'
         )
         await self._handle_auto_delivery(
             websocket, sync_message, '未知用户',
-            buyer_id, item_id, chat_id, msg_time,
+            _buyer_for_delivery, item_id, chat_id, msg_time,
         )
         return True
 
