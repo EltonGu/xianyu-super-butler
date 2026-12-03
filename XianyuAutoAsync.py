@@ -849,8 +849,17 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】清理日志文件时出错: {self._safe_str(e)}")
             return 0
 
-    def __init__(self, cookies_str=None, cookie_id: str = "default", user_id: int = None):
-        """初始化闲鱼直播类"""
+    def __init__(self, cookies_str=None, cookie_id: str = "default", user_id: int = None,
+                 register: bool = True):
+        """初始化闲鱼直播类
+
+        Args:
+            register: 是否把本实例注册到类级 XianyuLive._instances 全局字典。
+                默认 True（长生命周期主实例需要注册供 API 使用）。所有临时实例
+                （刷新详情/同步商品/刷新cookie等，用完即弃）必须传 False，否则会
+                把全局字典里的真主实例覆盖成 disconnected/ws=None 的空壳，导致
+                手动发货等 API 误判"连接已断开"。
+        """
         logger.info(f"【{cookie_id}】开始初始化XianyuLive...")
 
         if not cookies_str:
@@ -1009,7 +1018,11 @@ class XianyuLive:
         self._init_order_status_handler()
 
         # 注册实例到类级别字典（用于API调用）
-        self._register_instance()
+        # 临时实例（register=False）不注册，避免覆盖真正长跑的主实例
+        if register:
+            self._register_instance()
+        else:
+            logger.info(f"【{self.cookie_id}】临时实例不注册到全局字典（register=False）")
 
     def _init_order_status_handler(self):
         """初始化订单状态处理器"""
@@ -8054,6 +8067,7 @@ class XianyuLive:
             SellerApiError,
             parse_sold_order,
         )
+        from utils.buyer_interaction_actions import build_interaction_actions
 
         # 默认评价文案：与前端「买家互动」页保持一致，读 auto_rate_template
         # （旧版本曾误读一个从未被写入的 auto_rate_content 键，导致用户设置的
@@ -8087,8 +8101,11 @@ class XianyuLive:
 
         api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
         try:
+            # 全量翻页拉取所有成功订单，而不只是第一页。原先只拉首页 50 条，
+            # 导致用户积压的历史待评价订单（超出首页）永远扫不到、不会自动评价。
+            # iter_sold_orders 以 next_page 为终止条件逐页拉取，并内置重试。
             try:
-                batch = await api.get_sold_orders(
+                raw_items = await api.iter_sold_orders(
                     query_code='TRADE_SUCCESS', rows_per_page=50
                 )
             except SellerApiError as exc:
@@ -8097,26 +8114,14 @@ class XianyuLive:
 
             # 先收集本轮要做出的动作计划，再逐个执行并在动作之间随机错开，
             # 这样能精确知道「后面还有没有动作要发」，避免多余等待。
-            pending_actions = []  # (kind, order_id)
-            for item in batch.get('items') or []:
-                parsed = parse_sold_order(item)
-                order_id = parsed.get('order_id')
-                if not order_id:
-                    continue
-                actions = parsed.get('trade_actions') or []
-
-                # 评价
-                if rate_on and order_id not in self._auto_rated_orders:
-                    self._auto_rated_orders.add(order_id)
-                    # sellerRateStatus 为 4 表示已评价过
-                    if parsed.get('seller_rate_status') != 4:
-                        pending_actions.append(('rate', order_id))
-
-                # 求花
-                if flower_on and order_id not in self._auto_flowered_orders:
-                    self._auto_flowered_orders.add(order_id)
-                    if 'REQUIRE_FLOWER' in actions:
-                        pending_actions.append(('flower', order_id))
+            parsed_orders = [parse_sold_order(item) for item in raw_items or []]
+            pending_actions = build_interaction_actions(
+                parsed_orders,
+                rate_on=rate_on,
+                flower_on=flower_on,
+                rated_set=self._auto_rated_orders,
+                flowered_set=self._auto_flowered_orders,
+            )
 
             total_actions = len(pending_actions)
             for idx, (kind, order_id) in enumerate(pending_actions):
@@ -10315,6 +10320,152 @@ class XianyuLive:
         )
         return True
 
+    async def _handle_buyer_shipment_reminder(self, websocket, message: dict,
+                                              buyer_id: str, msg_time: str) -> bool:
+        """处理「等待卖家发货」red-reminder 帧触发的自动发货。
+
+        该帧形如::
+
+            {'1': '<buyer>@goofish', '2': 1,
+             '3': {'redReminder': '等待卖家发货', 'redReminderStyle': '1'},
+             '4': <时间戳整数>}
+
+        特点：不带 orderId、message['4'] 不是 dict（时间戳），message['1'] 是买家串，
+        商品ID从 message 里提取会拿到买家ID（错的）。因此这里用买家ID反查卖家端
+        该买家的待发货订单，拿到权威 order_id / item_id 后再交给 _handle_auto_delivery。
+
+        为了不误发：只取该买家"最新一单"且状态为待发货(pending_ship)的订单；
+        若查不到则不处理（返回 False，交给后续兜底逻辑）。
+
+        Returns:
+            bool: True 表示已进入自动发货流程（调用方应 return）。
+        """
+        if not buyer_id or buyer_id in ('unknown_user', 'unknown'):
+            return False
+
+        from app.db_manager import db_manager
+        from utils.xianyu_seller_api import XianyuSellerAPI
+        from utils.xianyu_seller_api import parse_sold_order
+        from utils.order_status_rules import normalize_order_status
+
+        # === 关键：该帧 message['1'] = '<peer>@goofish' 里的是会话扇出ID(sid/chat_id)，
+        # 不是买家真实 userId。若直接拿它当 buyer_id 去比对卖家端订单
+        # (parse_sold_order 返回的是 buyerInfoVO.buyerId)，会永远匹配不上 → 反查失败。
+        # 因此先归一化出 sid 与真实买家ID：
+        #   - sid(message['1']) 常用于按 chat_id 精确定位本地订单
+        #   - 真实 buyer_id 需要从本地订单(chat_id=sid)反解，或从 message 里直接取 senderUserId
+        sid = None
+        message_1 = message.get('1')
+        if isinstance(message_1, str) and '@' in message_1:
+            sid = message_1.split('@')[0]
+        elif isinstance(message_1, dict) and isinstance(message_1.get('10'), dict):
+            sid = str(message_1['10'].get('senderUserId') or '') or None
+
+        # 传进来的 buyer_id 可能本身就是 sid（handle_message 从 message['1'] 取），
+        # 也可能已是真实 buyer_id；两者都记下来分别尝试。
+        candidate_ids = []
+        for _cid in (buyer_id, sid):
+            if _cid and _cid not in ('unknown_user', 'unknown') and str(_cid) not in candidate_ids:
+                candidate_ids.append(str(_cid))
+
+        order_id = ''
+        item_id = ''
+        buyer_id_resolved = ''
+
+        # 1) 卖家端反查：遍历该账号所有近期订单，只要订单的 buyer_id 命中候选ID 或
+        #    与 sid 对应的就是目标单。parse_sold_order 不含 sid，故以 buyer_id 命中为准。
+        #    若候选ID都不匹配（典型：候选只是 sid），则退回本地库按 chat_id=sid 定位，
+        #    从本地订单拿到真实 buyer_id，再用真实 buyer_id 匹配卖家端订单。
+        try:
+            seller_api = XianyuSellerAPI(self.cookie_id, self.cookies_str)
+            resp = await seller_api.get_sold_orders(page_number=1, rows_per_page=50, query_code='ALL')
+            items = resp.get('items') or []
+            parsed_orders = [parse_sold_order(it) for it in items]
+
+            # 1a) 直接按候选ID(hypothesis buyer)匹配
+            best = None
+            for parsed in parsed_orders:
+                if str(parsed.get('buyer_id') or '') not in candidate_ids:
+                    continue
+                if normalize_order_status('', parsed.get('status_text')) != 'pending_ship':
+                    continue
+                if not best or str(parsed.get('created_at') or '') > str(best.get('created_at') or ''):
+                    best = parsed
+
+            # 1b) 仍未命中：用 sid 从本地库反解真实 buyer_id，再匹配卖家端订单
+            if not best and sid:
+                try:
+                    local = db_manager.get_recent_order_by_chat_id(self.cookie_id, sid)
+                    if local and local.get('buyer_id'):
+                        real_buyer = str(local.get('buyer_id'))
+                        buyer_id_resolved = real_buyer
+                        for parsed in parsed_orders:
+                            if str(parsed.get('buyer_id') or '') != real_buyer:
+                                continue
+                            if normalize_order_status('', parsed.get('status_text')) != 'pending_ship':
+                                continue
+                            if not best or str(parsed.get('created_at') or '') > str(best.get('created_at') or ''):
+                                best = parsed
+                except Exception as e:
+                    logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒按chat_id反解买家失败: {self._safe_str(e)}')
+
+            if best:
+                order_id = str(best.get('order_id') or '')
+                item_id = str(best.get('item_id') or '')
+                buyer_id_resolved = str(best.get('buyer_id') or buyer_id_resolved or '')
+                logger.info(
+                    f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒反查到待发货订单: '
+                    f'order_id={order_id}, item_id={item_id}, buyer_id={buyer_id_resolved}'
+                )
+        except Exception as e:
+            logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒反查订单失败: {self._safe_str(e)}')
+
+        # 2) 卖家端没查到，退回本地库：优先按 chat_id=sid 精确定位（最可靠），
+        #    再按候选买家ID兜底。
+        if not order_id:
+            try:
+                recent = None
+                if sid:
+                    recent = db_manager.get_recent_order_by_chat_id(self.cookie_id, sid)
+                if not recent:
+                    for _cid in candidate_ids:
+                        recent = db_manager.get_recent_order_by_buyer(self.cookie_id, _cid)
+                        if recent:
+                            break
+                if recent:
+                    order_id = str(recent.get('order_id') or '')
+                    item_id = str(recent.get('item_id') or '')
+                    buyer_id_resolved = str(recent.get('buyer_id') or buyer_id_resolved or '')
+                    logger.info(
+                        f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒退回本地库反查到订单: '
+                        f'order_id={order_id}, item_id={item_id}, buyer_id={buyer_id_resolved}'
+                    )
+            except Exception as e:
+                logger.warning(f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒查本地库失败: {self._safe_str(e)}')
+
+        if not order_id or not item_id:
+            logger.warning(
+                f'[{msg_time}] 【{self.cookie_id}】"等待卖家发货"提醒(sid={sid}, buyer候选={candidate_ids})'
+                f'未能确定待发货订单，跳过自动发货（本次反查无结果，订单可能尚未同步到卖家端）'
+            )
+            return False
+
+        # 3) 构造可复用 _extract_order_id 的消息副本，进入统一自动发货流程
+        #    chat_id 优先取 sid（会话ID），而非 message['2']（该帧里是 1）。
+        chat_id = sid or ''
+        sync_message = dict(message)
+        sync_message['3'] = {'orderId': order_id}
+        _buyer_for_delivery = buyer_id_resolved or (candidate_ids[0] if candidate_ids else '')
+        logger.info(
+            f'[{msg_time}] 【{self.cookie_id}】✅ "等待卖家发货"提醒触发自动发货，订单ID={order_id}，'
+            f'买家={_buyer_for_delivery}，进入订单校验'
+        )
+        await self._handle_auto_delivery(
+            websocket, sync_message, '未知用户',
+            _buyer_for_delivery, item_id, chat_id, msg_time,
+        )
+        return True
+
     async def handle_message(self, message_data, websocket):
         """处理所有类型的消息"""
         try:
@@ -10553,6 +10704,18 @@ class XianyuLive:
                 elif red_reminder == '等待卖家发货':
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
                     logger.info(f'[{msg_time}] 【系统】交易成功 {user_url} 等待卖家发货')
+                    # 付款成功后的「等待卖家发货」提醒帧（message['1']='<buyer>@goofish'，
+                    # message['3'].redReminder='等待卖家发货'，message['4']=时间戳整数）通常
+                    # 不携带 orderId，也不走标准聊天帧，导致 _try_handle_sync_frame_auto_delivery
+                    # 无法识别（它读 message['4'] 且要求是 dict）→ 自动发货漏触发。
+                    # 这里用买家ID反查卖家端该买家的待发货订单，拿到权威 order_id/item_id 后
+                    # 直接进入自动发货流程。
+                    try:
+                        handled = await self._handle_buyer_shipment_reminder(websocket, message, user_id, msg_time)
+                        if handled:
+                            return
+                    except Exception as e:
+                        logger.error(f'[{msg_time}] 【{self.cookie_id}】处理"等待卖家发货"提醒自动发货异常: {self._safe_str(e)}')
                     # return
             except:
                 pass
