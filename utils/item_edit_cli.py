@@ -21,7 +21,7 @@ import sys
 
 import aiohttp
 
-from utils.item_edit import append_desc_to_item
+from utils.item_edit import append_desc_to_item, replace_desc_in_item
 
 
 DEFAULT_DB = "/app/data/xianyu_data.db"
@@ -62,10 +62,16 @@ async def _run(args):
     ok = fail = skip = 0
     async with aiohttp.ClientSession() as session:
         for idx, item_id in enumerate(item_ids, 1):
-            r = await append_desc_to_item(
-                session, cookies, item_id, args.line, dry_run=args.dry_run,
-                mode=args.mode, heading=args.heading,
-            )
+            if args.remove:
+                r = await replace_desc_in_item(
+                    session, cookies, item_id, args.remove, args.replace,
+                    dry_run=args.dry_run,
+                )
+            else:
+                r = await append_desc_to_item(
+                    session, cookies, item_id, args.line, dry_run=args.dry_run,
+                    mode=args.mode, heading=args.heading,
+                )
             cookies = r["cookies_str"]
             status = "OK" if r["success"] else "FAIL"
             if r.get("submitted") is False and r["success"]:
@@ -87,7 +93,9 @@ def main():
     parser.add_argument("--cookie", required=True, help="cookie_id(数据库 cookies.id)")
     parser.add_argument("--item", help="单个商品ID")
     parser.add_argument("--all", action="store_true", help="对该账号全部本地商品逐个处理")
-    parser.add_argument("--line", required=True, help="要追加的一行文字")
+    parser.add_argument("--line", help="要追加的一行文字（--remove 时可不填）")
+    parser.add_argument("--remove", help="要删除的子串；给出后进入“替换/删除”模式，不做追加")
+    parser.add_argument("--replace", default="", help="配合 --remove，把该子串替换成什么（默认空=删除）")
     parser.add_argument("--dry-run", action="store_true", help="只预览不提交")
     parser.add_argument("--interval", type=float, default=2.0, help="每个商品之间的间隔秒数")
     parser.add_argument("--mode", choices=["section", "append"], default="section",

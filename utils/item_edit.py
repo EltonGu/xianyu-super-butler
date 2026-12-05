@@ -262,6 +262,71 @@ def _gen_uuid_hex() -> str:
     return uuid.uuid4().hex
 
 
+async def replace_desc_in_item(
+    session: aiohttp.ClientSession,
+    cookies_str: str,
+    item_id: str,
+    old: str,
+    new: str = "",
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """把描述中的 ``old`` 子串替换为 ``new``（默认删除）后提交。
+
+    - 若描述里不含 ``old``，视为已处理，返回 success + submitted=False（幂等）。
+    - dry_run 只返回差异，不提交。
+
+    Returns:
+        ``{"success","message","item_id","old_desc","new_desc","submitted","cookies_str"}``
+    """
+    detail = await fetch_edit_detail(session, cookies_str, item_id)
+    cookies_str = detail["cookies_str"]
+    if not detail["success"]:
+        return {
+            "success": False,
+            "message": f"读取编辑详情失败: {detail['message']}",
+            "item_id": str(item_id),
+            "cookies_str": cookies_str,
+        }
+    data = detail.get("data") or {}
+    old_desc = (data.get("itemTextDTO") or {}).get("desc") or ""
+
+    if old not in old_desc:
+        return {
+            "success": True,
+            "message": "描述不含该内容，跳过（幂等）",
+            "item_id": str(item_id),
+            "old_desc": old_desc,
+            "new_desc": old_desc,
+            "submitted": False,
+            "cookies_str": cookies_str,
+        }
+
+    new_desc = old_desc.replace(old, new)
+    payload = build_edit_payload(data, new_desc)
+
+    if dry_run:
+        return {
+            "success": True,
+            "message": "dry_run：未提交",
+            "item_id": str(item_id),
+            "old_desc": old_desc,
+            "new_desc": new_desc,
+            "submitted": False,
+            "cookies_str": cookies_str,
+        }
+
+    result = await edit_item_payload(session, cookies_str, payload)
+    return {
+        "success": result["success"],
+        "message": result["message"],
+        "item_id": str(item_id),
+        "old_desc": old_desc,
+        "new_desc": new_desc,
+        "submitted": result["success"],
+        "cookies_str": result["cookies_str"],
+    }
+
+
 async def append_desc_to_item(
     session: aiohttp.ClientSession,
     cookies_str: str,
